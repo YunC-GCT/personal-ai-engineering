@@ -21,7 +21,7 @@ const label=s=>typeof s==='string'&&/^[\w.-]{1,48}$/.test(s)
 export function bill(path,records,origin,cap){
   const u={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0,codex:0,cap,
     missing:[],financialGaps:['DSH 订阅/API'],requests:[],periods:[],fees:{},subscriptionUnits:null}
-  const periods=new Map(),seen=new Map()
+  const periods=new Map(),seen=new Map(),charges=new Map()
   let prior=0
   for(const [i,events] of records.entries()){
     const dir=path[i], receipts=new Map()
@@ -66,18 +66,35 @@ export function bill(path,records,origin,cap){
         if(count(tokens))u[role]+=tokens
       }
       if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens)u.missing.push(source)
-      if(!added)continue
-      if(added!==turns.length){u.financialGaps.push(source+' overlap');continue}
       const p=data?.period
       if(label(p?.account)&&label(p.window)&&count(p.remaining))
         periods.set(p.account+'/'+p.window,{account:p.account,window:p.window,remaining:p.remaining})
-      if(count(data?.subscriptionUnits))u.subscriptionUnits=(u.subscriptionUnits??0)+data.subscriptionUnits
-      else u.financialGaps.push(source+' 订阅')
+      const ids=data?.turnKeys
+      const group=Array.isArray(ids)&&ids.length===turns.length&&ids.every(Boolean)?
+        JSON.stringify([...ids].sort()):source
+      if(added!==turns.length&&!charges.has(group)){u.financialGaps.push(source+' overlap');continue}
+      const charge=charges.get(group)??{source}
       const fee=data?.apiFee
-      if(/^[A-Z]{3}$/.test(fee?.currency)&&count(fee.micros))
-        u.fees[fee.currency]=(u.fees[fee.currency]??0)+fee.micros
-      else u.financialGaps.push(source+' API')
+      const values={
+        units:count(data?.subscriptionUnits)?data.subscriptionUnits:undefined,
+        cost:/^[A-Z]{3}$/.test(fee?.currency)&&count(fee.micros)?[fee.currency,fee.micros]:undefined
+      }
+      for(const [key,value] of Object.entries(values)){
+        if(value===undefined)continue
+        if(charge[key]===undefined)charge[key]=value
+        else if(JSON.stringify(charge[key])!==JSON.stringify(value)){
+          charge[key]=null
+          u.financialGaps.push(source+' '+key+' 冲突')
+        }
+      }
+      charges.set(group,charge)
     }
+  }
+  for(const {source,units,cost} of charges.values()){
+    if(count(units))u.subscriptionUnits=(u.subscriptionUnits??0)+units
+    else u.financialGaps.push(source+' 订阅')
+    if(cost)u.fees[cost[0]]=(u.fees[cost[0]]??0)+cost[1]
+    else u.financialGaps.push(source+' API')
   }
   if(!count(u.root)||u.root<prior)u.missing.push('DSH session')
   u.periods=[...periods.values()]

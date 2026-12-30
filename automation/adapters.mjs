@@ -200,7 +200,8 @@ export async function verify(dir,args,signal) {
 export function parseReview({out,err,code}) {
   const events=out.trim().split(/\r?\n/).filter(Boolean).map(jsonOnly)
   const final=events.at(-1)
-  const usage=err.split(/\r?\n/).filter(l=>l.startsWith('PAES_METER ')).map(l=>jsonOnly(l.slice(11)))
+  const meterLines=err.split(/\r?\n/).filter(l=>l.startsWith('PAES_METER '))
+  const usage=[...new Set(meterLines)].map(l=>jsonOnly(l.slice(11)))
   const meta={code,session:final?.sessionId,profile:'paes-ptc-once',stop:final?.reason?.kind,
     model:usage[0]?.model,provider:usage[0]?.provider,
     // paes-ptc-once allows exactly one model request per independent session.

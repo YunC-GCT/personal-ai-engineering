@@ -523,3 +523,27 @@ test('new dependency in approved code stops before candidate tests or outbound r
   assert(!fs.existsSync(join(r.dir,'review-input.txt')))
   assert.equal(read(join(r.dir,'code/scale.py')),read(join(rootFor('demo'),'scale.py')))
 })
+
+test('identical PTC meter events keep one valid verdict, later quota observations reconcile or flag disagreement',async()=>{
+  const sessionId='one-session'
+  const row='PAES_METER '+JSON.stringify({session:sessionId,provider:'fixture',usage:{totalTokens:87}})
+  const r=await run(demo(),async()=>true,{...mockOps(),review:async packet=>{
+    const {text}=await fakeReview(packet)
+    const out=[{type:'session',sessionId},{type:'final',sessionId,reason:{kind:'completed'},text}].map(e=>JSON.stringify(e)).join('\n')
+    const response=local.parseReview({out,err:row+'\n'+row,code:0})
+    response.meta.period={account:'shared',window:'week',remaining:80}
+    response.meta.apiFee={currency:'CNY',micros:5000}
+    return response
+  }})
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  const copy=JSON.parse(read(join(r.dir,'ptc-usage.json')))
+  copy.period.remaining=70
+  copy.apiFee.micros=1000
+  fs.appendFileSync(join(r.dir,'events.jsonl'),'{"step":"ptc-dispatched","receipt":"ptc-usage-2.json"}\n')
+  fs.writeFileSync(join(r.dir,'ptc-usage-2.json'),JSON.stringify(copy))
+  const status=statusText(r.run,origin)
+  assert.match(status,/PTC 87/)
+  assert.match(status,/shared\/week 70/)
+  assert.match(status,/账单缺项.*冲突/)
+  assert.match(status,/API 实付 未知/)
+})
