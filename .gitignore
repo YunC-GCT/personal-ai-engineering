@@ -3,8 +3,13 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/AGENTS.md
 !/README.md
 !/PAES-V1-设计与实施方案.md
+
+!/.github/
+/.github/*
+!/.github/pull_request_template.md
 
 !/docs/
 /docs/*
