@@ -5,6 +5,8 @@ import {randomUUID} from 'node:crypto'
 import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest} from './projects.mjs'
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.mjs'
 export {scanTests}
+import {bill} from './usage.mjs'
+import {admit,dispatch,budgetPolicy} from './budget.mjs'
 import * as local from './adapters.mjs'
 
 export function ticketLocation(a) {
@@ -189,18 +191,24 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     check(material.length<=60000,'Shorten prompt excerpts')
     for(const f of a.files)check(!baseline.manifest[f]||a.context.some(x=>x.split(':')[0]===f),'Include source for '+f)
     if(resume)check(hash(material)===resume.approval.contextHash,'Approved context changed')
-    const version=hash(JSON.stringify({run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
+    const policy=resume?.policy??budgetPolicy(a,origin)
+    const version=hash(JSON.stringify({policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
     const contract=spec(a,test,baseline.base,run,version)+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
-    record('contract.json',{...a,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
+    record('contract.json',{...a,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
     const piInput=resume?'':clean(piRequest(contract,material,test))
-    const budgetUsed=()=>[usage.root,usage.pi,usage.ptc].reduce((n,x)=>n+(x??0),0)
+    const paths=[...(resume?.history??[]),dir]
+    const ledger={policy,signal,usage:()=>bill(paths,paths.map(p=>read(inside(p,'events.jsonl')).trim().split('\n').map(JSON.parse)),origin,a.budget,policy.reserve),
+      log,record:(name,meta)=>{record(name,meta);usage[name.split('-')[0]]=meta.tokens}}
+    const estimate=(input,output)=>({input:Math.ceil(input.length/3),output})
+    const piEstimate=estimate(piInput,3000)
     if(!resume){
       record('pi-input.txt',piInput)
-      check(budgetUsed()+Math.ceil((piInput.length+material.length)/3)+5800<a.budget,'Insufficient budget including review reserve')
+      admit(ledger,'pi',piEstimate)
       phase='contract'
       const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)))+
         '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract
       await ask('批准本票、立票写入及一次 Pi 实施？\n'+baseScope+
+        '\n本地预算限制（时间毫秒，金额为 CNY 百万分之一，周期池按 Token，输入输出为软估计，可能超出） '+JSON.stringify(policy)+
         '\n写入 '+ticketLocation(a)+'。已知主会话累计 '+usage.root+' Token，尚不含后续回复。'+
         '\n审批前请核对外发原文 '+join(dir,'pi-input.txt')+'\n输入 SHA-256 '+hash(piInput)+'\n另需确认补丁才可执行测试和外发评审。')
       if(extendWrite.length){
@@ -254,10 +262,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       phase='pi'
       await local.checkDrift(a,baseline,test,signal)
       verifyInputs(initial)
-      log('pi-dispatched',{input:hash(piInput)})
-      const proposal=await ops.implement(piInput,signal)
-      usage.pi=proposal.meta.tokens
-      record('pi-usage.json',proposal.meta)
+      const proposal=await dispatch(ledger,'pi',piEstimate,active=>ops.implement(piInput,active),{input:hash(piInput)})
       check(proposal.valid,'Pi returned no verified final response. No retry.')
       verifyInputs(initial)
       const response=local.jsonOnly(clean(proposal.text))
@@ -271,12 +276,12 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     if(resume)check(digest===resume.approval.digest,'Continuation patch changed')
     record('candidate.patch',patch)
     await local.patchCheck(code,patch,signal)
-    check(usage.pi>0 && budgetUsed()+Math.ceil((patch.length+material.length)/3)+2200<a.budget,
-      'Usage unavailable or insufficient review budget')
+    check(usage.pi>0,'Missing Pi usage')
+    admit(ledger,'ptc',estimate(patch+material+contract,2200))
     phase='code-approval'
     if(!resume)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
       '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
-      '\n外发范围为上述已批契约和片段、此补丁、测试 ID 与结果摘要。已知用量 '+budgetUsed()+' / '+a.budget+
+      '\n外发范围为上述已批契约和片段、此补丁、测试 ID 与结果摘要。已知用量 '+ledger.usage().known+' / '+a.budget+
       '，费用另计。禁止合并。\n'+patch.slice(0,1100)+(patch.length>1100?'\n…完整差异见本地文件':''))
     const guard=async expected=>{
       await local.checkDrift(a,baseline,test,signal)
@@ -313,16 +318,14 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       digest,greenDigest,rules,environment:{imageTest:env.imageTest,compose:locked,checks:trusted},summary})
     phase='ptc'
     const packet=clean(reviewRequest(contract,material,patch,digest,summary))
-    check(packet.length<90000 && budgetUsed()+Math.ceil(packet.length/3)+1200<a.budget,'PTC reserve exhausted')
-    record('review-input.txt',packet);log('ptc-dispatched',{digest,input:hash(packet)})
-    const answer=await ops.review(packet,signal)
-    usage.ptc=answer.meta.tokens
-    record('ptc-usage.json',answer.meta)
+    check(packet.length<90000,'PTC packet too large')
+    record('review-input.txt',packet)
+    const answer=await dispatch(ledger,'ptc',estimate(packet,1200),active=>ops.review(packet,active),{digest,input:hash(packet)})
     check(answer.valid && answer.meta.session!==origin.session,'Review failed or session not independent')
     review=judge(answer.text,digest)
     record('review.json',review)
     await guard(greenDigest)
-    check(usage.ptc>0 && budgetUsed()<=a.budget,'Usage unavailable or budget exceeded. No further dispatch.')
+    check(usage.ptc>0,'Usage unavailable or budget exceeded. No further dispatch.')
     if(review.verdict!=='approve'||review.findings.length)
       return finish('REVIEW_BLOCKED','Review needs attention. See review.json')
     phase='human-delivery'

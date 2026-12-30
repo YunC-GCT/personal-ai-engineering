@@ -1,0 +1,82 @@
+import fs from 'node:fs'
+import {check,inside,read,runtime} from './projects.mjs'
+import {count} from './usage.mjs'
+
+const accounts={pi:'openai-codex',ptc:'deepseek-account'}
+const validName=s=>typeof s==='string'&&/^[a-zA-Z0-9_-]{1,40}$/.test(s)
+function keys(value,allowed){
+  check(value&&typeof value==='object'&&!Array.isArray(value)&&
+    Object.keys(value).every(k=>allowed.includes(k)),'Invalid local budget settings')
+}
+
+// Only trusted local input can supply current headroom. Never accept this from a model.
+export function budgetPolicy(a,origin){
+  const file=inside(runtime,'workspace/limits/'+a.project+'-'+a.slug+'.json')
+  const config=fs.existsSync(file)?JSON.parse(read(file)):{}
+  keys(config,['session','until','reserve','pools','funds','pi','ptc'])
+  if(fs.existsSync(file))check(config.session===origin.session&&count(config.until),'Unbound budget snapshot')
+  const policy={reserve:6000,funds:0,pools:{},...config}
+  delete policy.session
+  check(count(policy.reserve)&&policy.reserve>0&&count(policy.funds)&&policy.pools&&
+    typeof policy.pools==='object'&&!Array.isArray(policy.pools)&&
+    Object.entries(policy.pools).every(([k,n])=>validName(k)&&count(n)),'Invalid budget or quota')
+  for(const [role,account] of Object.entries(accounts)){
+    const stage={account,steps:1,ms:role==='pi'?420000:330000,maxInput:30000,maxOutput:8192,
+      fee:role==='pi'||origin.simulation?0:null,...config[role]}
+    keys(stage,['account','steps','ms','maxInput','maxOutput','fee','pool'])
+    check(validName(stage.account)&&[stage.steps,stage.ms,stage.maxInput,stage.maxOutput].every(count)&&
+      (stage.fee===null||count(stage.fee))&&stage.ms<=1800000&&
+      (stage.pool===undefined||Object.hasOwn(policy.pools,stage.pool)),'Invalid stage limit')
+    policy[role]=stage
+  }
+  return policy
+}
+
+// Admission and settlement share the existing event log and read-only billing projection.
+export function admit({usage,policy},role,estimate) {
+  const u=usage(),stage=policy[role]
+  const reservation=estimate.input+estimate.output
+  const available=role==='ptc'?u.cap-u.known-u.inFlight:u.available
+  check(count(estimate.input)&&count(estimate.output)&&count(reservation),'Unknown request size')
+  check(stage.account===accounts[role],'Model account not approved. Verify the contract.')
+  check(estimate.input<=stage.maxInput,'Request input limit. Reduce context.')
+  check(estimate.output<=stage.maxOutput,'Request output limit. Revise the estimate or seek approval.')
+  check(reservation<=available,'Task budget: need '+reservation+' available '+available+'. Seek approval.')
+  check(u.total!==null,'Unsettled request. Reconcile before dispatch.')
+  check(u.requests.filter(r=>r.role===role).length<stage.steps,'Agent step limit. Seek approval.')
+  check(stage.ms>0,'Agent time limit. Seek approval.')
+  check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
+  if(stage.pool){
+    const spent=['pi','ptc'].filter(k=>policy[k].pool===stage.pool).reduce((s,k)=>s+u[k],0)
+    const remaining=Math.min(policy.pools[stage.pool]-spent,
+      ...u.periods.filter(p=>p.account===stage.pool).map(p=>p.remaining))
+    check(remaining>=reservation,'Shared period limit. Wait for quota.')
+  }
+  check(count(stage.fee)&&!u.unpriced,'API fee unknown. Reconcile charges before dispatch.')
+  check((u.fees.CNY??0)+stage.fee<=policy.funds,'API funds limit. Seek approval.')
+  return reservation
+}
+
+export async function dispatch(ledger,role,estimate,send,metadata={}) {
+  const {usage,log,record,policy,signal}=ledger
+  const reservation=admit(ledger,role,estimate)
+  const {ms,fee}=policy[role]
+  const deadline=AbortSignal.timeout(ms)
+  const active=signal?AbortSignal.any([signal,deadline]):deadline
+  active.throwIfAborted()
+  log(role+'-dispatched',{...metadata,reservation,fee,estimate,ms})
+  let result
+  try{result=await send(active)}
+  catch(error){
+    if(deadline.aborted)throw Error('Agent time limit. Result unknown. Reconcile before dispatch.')
+    throw Error('Result unknown. Reconcile before dispatch.',{cause:error})
+  }
+  record(role+'-usage.json',result.meta)
+  const u=usage()
+  check(u.total!==null,'Usage unknown. Reconcile before any new dispatch.')
+  check(u.total<=u.cap,'Task budget exceeded by '+(u.total-u.cap)+'. No further dispatch.')
+  check(!deadline.aborted,'Agent time limit. No further dispatch.')
+  check(!['length','max_tokens','truncated'].includes(result.meta.stop),'Incomplete evidence: truncated response. Do not retry.')
+  active.throwIfAborted()
+  return result
+}

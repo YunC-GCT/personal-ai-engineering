@@ -86,7 +86,7 @@ export function inspect(ref,origin) {
       entry.total===cap+entry.previouslySpent&&entry.total<=100000,'Invalid budget evidence')
     cap=entry.total
   }
-  const usage=bill(path,records,origin,cap)
+  const usage=bill(path,records,origin,cap,c.policy?.reserve)
   const unknown=usage.total===null
   const invalid=path.map(proofIssue).find(Boolean)
   const proof=!!result&&!invalid
@@ -127,6 +127,7 @@ function planEdits(dir,a,test,patch,changes){
 
 export async function prepare(ref,origin,signal){
   const {state:s,c,result,path,all}=inspect(ref,origin)
+  check(s.usage.remaining===null||s.usage.remaining>0,'Task budget exhausted. New authorization required.')
   check(s.status==='BLOCKED'&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
     ['red','green','regression','probe','code-approval','ptc'].includes(s.phase),'No confirmed pre-review checkpoint')
   check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
@@ -176,7 +177,7 @@ export async function prepare(ref,origin,signal){
     digest,accountCap,note:r.note,review:'deepseek-account/deepseek-flash, once',regression:a.regression}
   const seal=hash(JSON.stringify(binding))
   const details={...binding,seal}
-  return {a,patch,details,resume:{run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
+  return {a,patch,details,resume:{policy:c.policy,history:path,run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details}}
 }

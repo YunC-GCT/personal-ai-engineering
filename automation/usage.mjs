@@ -18,13 +18,13 @@ export function turnUsage(role,entries){
 
 const roles={pi:'Pi',ptc:'PTC',codex:'Codex'}
 const label=s=>typeof s==='string'&&/^[\w.-]{1,48}$/.test(s)
-export function bill(path,records,origin,cap){
+export function bill(path,records,origin,cap,reserve=6000){
   const u={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0,codex:0,cap,
-    missing:[],financialGaps:['DSH 订阅/API'],requests:[],periods:[],fees:{},subscriptionUnits:null}
+    inFlight:0,unpriced:false,reserve,missing:[],financialGaps:['DSH 订阅/API'],requests:[],periods:[],fees:{},subscriptionUnits:null}
   const periods=new Map(),seen=new Map(),charges=new Map()
   let prior=0
   for(const [i,events] of records.entries()){
-    const dir=path[i], receipts=new Map()
+    const dir=path[i], receipts=new Map(),holds=new Map(),metered=new Set()
     for(const event of events){
       if(event.step==='start'&&count(event.origin?.tokens))prior=Math.max(prior,event.origin.tokens)
       const role=/^(pi|ptc|codex)-dispatched$/.exec(event.step)?.[1]
@@ -37,6 +37,9 @@ export function bill(path,records,origin,cap){
       const identity=JSON.stringify(event)
       if(receipts.has(name)&&receipts.get(name)!==identity)u.missing.push(name+' conflict')
       receipts.set(name,identity)
+      if(event.fee>0)metered.add(name)
+      if(count(event.reservation))holds.set(name,event.reservation)
+      if(role==='ptc')u.reserve=0
     }
     for(const name of fs.readdirSync(dir).filter(f=>/^(pi|ptc|codex)-usage(-\d+)?\.json$/.test(f))){
       if(!receipts.has(name)){
@@ -47,7 +50,7 @@ export function bill(path,records,origin,cap){
     for(const name of receipts.keys()){
       const role=name.split('-')[0]
       let data
-      try{data=JSON.parse(read(inside(dir,name)))}catch{u.missing.push(name);continue}
+      try{data=JSON.parse(read(inside(dir,name)))}catch{u.inFlight+=holds.get(name)??0;u.missing.push(name);continue}
       const turns=Array.isArray(data?.turns)?data.turns:[data?.tokens]
       const source=i?'resume-'+i+'/'+name:name
       let known=0,added=0
@@ -65,7 +68,10 @@ export function bill(path,records,origin,cap){
         u.requests.push({role,tokens:count(tokens)?tokens:null})
         if(count(tokens))u[role]+=tokens
       }
-      if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens)u.missing.push(source)
+      if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens){
+        u.missing.push(source)
+        u.inFlight+=Math.max(0,(holds.get(name)??0)-known)
+      }
       const p=data?.period
       if(label(p?.account)&&label(p.window)&&count(p.remaining))
         periods.set(p.account+'/'+p.window,{account:p.account,window:p.window,remaining:p.remaining})
@@ -75,6 +81,7 @@ export function bill(path,records,origin,cap){
       if(added!==turns.length&&!charges.has(group)){u.financialGaps.push(source+' overlap');continue}
       const charge=charges.get(group)??{source}
       const fee=data?.apiFee
+      if(metered.has(name)&&(!count(fee?.micros)||fee.currency!=='CNY'))u.unpriced=true
       const values={
         units:count(data?.subscriptionUnits)?data.subscriptionUnits:undefined,
         cost:/^[A-Z]{3}$/.test(fee?.currency)&&count(fee.micros)?[fee.currency,fee.micros]:undefined
@@ -83,6 +90,7 @@ export function bill(path,records,origin,cap){
         if(value===undefined)continue
         if(charge[key]===undefined)charge[key]=value
         else if(JSON.stringify(charge[key])!==JSON.stringify(value)){
+          if(key==='cost')u.unpriced=true
           charge[key]=null
           u.financialGaps.push(source+' '+key+' 冲突')
         }
@@ -102,6 +110,7 @@ export function bill(path,records,origin,cap){
   if(!count(u.known))u.missing.push('overflow')
   u.total=u.missing.length?null:u.known
   u.remaining=u.total===null||!count(cap)?null:cap-u.total
+  u.available=count(cap)?Math.max(0,cap-u.known-u.inFlight-u.reserve):null
   return u
 }
 
@@ -117,6 +126,7 @@ export function usageRows(u){
     'DSH '+(u.root??'未知')+'（含缓存读取 '+(u.cached??'未知')+'） · Pi '+u.pi+' · PTC '+u.ptc+' · Codex '+u.codex,
     '累计 '+(u.total??'待对账，已知 '+u.known)+' / '+(u.cap??'未知')+' Token · '+
       (u.remaining<0?'超出 '+(-u.remaining):'余量 '+(u.remaining??'未知')),
+    '在途 '+u.inFlight+' · 必要储备 '+u.reserve+' · 新工作可用 '+(u.available??'未知')+' Token（软目标，实际可能超出'+(u.total===null?'，待对账，暂停派发':'')+'）',
     '单次请求（主会话仅有累计） '+(limited(requests,20)||'无已知记录'),
     ...(u.missing.length?['缺失或冲突 '+limited(u.missing,10)]:[]),
     '账单缺项 '+limited(u.financialGaps,10),

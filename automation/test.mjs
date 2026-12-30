@@ -293,6 +293,9 @@ test('status replays the SIT bill once, with known overspend and missing invoice
   const who={...origin,tokens:54837,cached:43136}
   const before=[read(r.ticket),read(join(r.dir,'events.jsonl'))]
   const status=statusText(r.run,who)
+  await assert.rejects(prepare(r.run,who),/budget/)
+  assert.equal(inspect(r.run,who).state.merged,false)
+  assert.equal(inspect(r.run,who).all.filter(e=>e.step==='ptc-dispatched').length,1)
   assert.match(status,/DSH 54837.*43136.*Pi 11584.*PTC 39101/)
   assert.match(status,/累计 105522 \/ 90000 Token.*超出 15522/)
   assert.match(status,/API.*未知/)
@@ -546,4 +549,136 @@ test('identical PTC meter events keep one valid verdict, later quota observation
   assert.match(status,/shared\/week 70/)
   assert.match(status,/账单缺项.*冲突/)
   assert.match(status,/API 实付 未知/)
+})
+
+test('budget gate keeps 6000 for review and 3000 in flight, rejecting 4001 before the provider',async()=>{
+  const {dispatch}=await import('./budget.mjs')
+  const {bill}=await import('./usage.mjs')
+  const work=fs.mkdtempSync(join(runtime,'temp','ledger-'))
+  const events=[]
+  const usage=()=>bill([work],[events],{tokens:17000},30000)
+  const sent=[]
+  const {budgetPolicy}=await import('./budget.mjs')
+  const ledger={usage,policy:budgetPolicy(demo(),origin),log:(step,data)=>events.push({step,...data}),
+    record:(name,meta)=>fs.writeFileSync(join(work,name),JSON.stringify(meta))}
+  const send=async()=>{sent.push('optional')}
+  await dispatch(ledger,'pi',{input:1000,output:2000},async()=>{
+    const pending=usage()
+    assert.equal(pending.inFlight,3000)
+    assert.equal(pending.available,4000)
+    await assert.rejects(dispatch(ledger,'pi',{input:2001,output:2000},send),/4001.*4000/)
+    assert.deepEqual(sent,[])
+    return {valid:true,meta:{tokens:2500}}
+  })
+  events.push({...events.find(e=>e.step==='pi-dispatched')})
+  assert.equal(usage().known,19500)
+  assert.equal(usage().inFlight,0)
+  assert.equal(usage().available,4500)
+  await dispatch(ledger,'ptc',{input:4000,output:2000},async()=>{
+    sent.push('ptc')
+    assert.equal(usage().available,4500)
+    return {valid:true,meta:{tokens:6000}}
+  })
+  assert.deepEqual(sent,['ptc'])
+  assert.equal(usage().available,4500)
+  assert.equal(usage().known,25500)
+})
+
+test('DSH delivery shows the open hold, settles a real overrun and never asks for review',async()=>{
+  let received=0,approvals=0
+  const a=demo()
+  let status
+  const r=await run(a,async()=>++approvals>0,{...mockOps(),implement:async prompt=>{
+    received++
+    status=statusText(a.slug,origin,true)
+    const reply=await fakePi(prompt)
+    reply.meta={tokens:31000}
+    return reply
+  },review:async()=>{received++;throw Error('over budget')}})
+  assert.match(status,/在途 [1-9]\d+ · 必要储备 6000 .*软目标.*待对账/)
+  assert.equal(r.status,'BLOCKED')
+  assert.equal(received,1)
+  assert.equal(approvals,1)
+  assert.match(statusText(r.run,origin),/超出 1000[\s\S]*在途 0/)
+  assert.equal(r.usage.pi,31000)
+  assert.match(r.detail,/budget.*1000/)
+  await assert.rejects(prepare(r.run,origin),/budget/)
+})
+
+function withLimits(a,limits){
+  const dir=join(runtime,'workspace/limits')
+  fs.mkdirSync(dir,{recursive:true})
+  fs.writeFileSync(join(dir,a.project+'-'+a.slug+'.json'),JSON.stringify({
+    session:origin.session,until:Date.now()+120000,...limits}),{flag:'wx'})
+  return a
+}
+test('dispatch limits survive status replay and stop at the first boundary before provider calls',async()=>{
+  for(const [limits,reason] of [
+    [{pi:{maxInput:2,maxOutput:1}},/input limit/],
+    [{pi:{maxOutput:2000}},/output limit/],
+    [{pi:{steps:0}},/step limit/],
+    [{pi:{ms:0}},/time limit/],
+    [{pi:{account:'unapproved'}},/account not approved/],
+    [{pi:{fee:null}},/fee unknown/],
+    [{pi:{fee:101},funds:100},/funds limit/],
+    [{pi:{pool:'shared'},pools:{shared:100}},/period limit/],
+    [{reserve:29000},/Task budget/]
+  ]){
+    let received=0
+    const a=withLimits(demo(),limits)
+    const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{received++;return fakePi(p)}})
+    assert.equal(received,0,JSON.stringify(limits))
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,reason)
+    assert.match(statusText(r.run,origin),reason)
+    await assert.rejects(prepare(r.run,origin))
+  }
+})
+
+test('unknown charges or exhausted shared balance after Pi prevent PTC even on a fresh resume',async()=>{
+  for(const [limits,reason] of [
+    [{pi:{fee:10},funds:100},/fee unknown/],
+    [{pi:{pool:'one'},ptc:{pool:'one'},pools:{one:30000}},/period limit/],
+    [{ptc:{account:'other'}},/account not approved/],
+    [{ptc:{fee:null}},/fee unknown/]
+  ]){
+    const a=withLimits(demo(),limits)
+    let pi=0,ptc=0
+    const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{
+      pi++
+      const reply=await fakePi(p)
+      reply.meta.period={account:'one',window:'day',remaining:20}
+      return reply
+    },review:async p=>{ptc++;return fakeReview(p)}})
+    assert.equal(pi,1)
+    assert.equal(ptc,0)
+    assert.match(r.detail,reason)
+    assert.match(statusText(r.run,origin),reason)
+    await assert.rejects(prepare(r.run,origin))
+  }
+})
+
+test('actual deadline, interrupted request and truncated completion never retry or deliver',async()=>{
+  for(const failure of ['deadline','disconnected','truncated']){
+    const a=withLimits(demo(),failure==='deadline'?{pi:{ms:25}}:{})
+    let pi=0,ptc=0
+    const r=await run(a,async()=>true,{...mockOps(),implement:async(p,signal)=>{
+      pi++
+      if(failure==='deadline')await new Promise((resolve,reject)=>{
+        const timeout=setTimeout(resolve,300)
+        signal.addEventListener('abort',()=>{clearTimeout(timeout);reject(signal.reason)},{once:true})
+      })
+      if(failure==='disconnected')throw Error('Connection closed')
+      const result=await fakePi(p)
+      result.meta.stop='length'
+      return {...result,valid:false}
+    },review:async p=>{ptc++;return fakeReview(p)}})
+    assert.equal(r.status,'BLOCKED')
+    assert.equal(r.merged,false)
+    const message=statusText(r.run,origin)
+    assert.match(message,failure==='deadline'?/time limit.*unknown/:failure==='disconnected'?/Result unknown.*Reconcile/:/Incomplete.*truncated/)
+    if(failure!=='truncated')assert.match(message,/在途 [1-9].*待对账/)
+    await assert.rejects(resumeCommand({ref:r.run},origin,new AbortController().signal))
+    assert.deepEqual([pi,ptc],[1,0])
+  }
 })
