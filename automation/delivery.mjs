@@ -110,7 +110,15 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     }catch{return false}
   }
   const usage={root:origin.tokens??null,cacheRead:origin.cached??null,pi:resume?.pi??null,ptc:null,fees:null,softTarget:a.budget}
-  const log=(step,data={})=>fs.appendFileSync(join(dir,'events.jsonl'),JSON.stringify({time:new Date().toISOString(),step,...data})+'\n')
+  let journal=''
+  const log=(step,data={})=>{
+    const path=inside(dir,'events.jsonl')
+    if(journal)check(fs.existsSync(path)&&read(path)===journal,'Changed evidence: events.jsonl')
+    const line=JSON.stringify({time:new Date().toISOString(),step,...data})+'\n'
+    fs.writeFileSync(path,line,{flag:journal?'a':'wx'})
+    journal+=line
+    proofs.set('events.jsonl',hash(journal))
+  }
   const ask=async reason=>{
     signal?.throwIfAborted()
     log('waiting-approval',{phase})
@@ -121,6 +129,10 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     signal?.throwIfAborted()
   }
   const finish=(status,detail)=>{
+    try{log(status,{phase})}catch{
+      status='BLOCKED'
+      detail='Changed evidence: events.jsonl'
+    }
     const result={run,status,phase,detail,dir,ticket,digest,usage,review:review?.verdict,origin,merged:false,
       evidenceMode:origin.simulation?'offline-fixture':a.project==='demo'?'demo':'project',
       attempt:resume?.attempt??0,parent:resume?.parent}
@@ -131,8 +143,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       fs.writeFileSync(ticket,updated+note)
       result.ticketHash=hash(fs.readFileSync(ticket))
     }
-    log(status,{phase});record('result.json',result)
-    proofs.set('events.jsonl',hash(fs.readFileSync(join(dir,'events.jsonl'))))
+    record('result.json',result)
     save(join(dir,'hashes.json'),Object.fromEntries(proofs))
     return result
   }
@@ -253,7 +264,9 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       for(const key of Object.keys(response))check(key==='edits','Pending approval for proposal change: '+key)
       proposed=response.edits
     }
-    const {out,patch}=applyEdits(code,a.files,test,proposed)
+    const {out,patch,prior}=applyEdits(code,a.files,test,proposed)
+    await local.checkImports(baseline.manifest,prior,out,signal)
+    verifyInputs(initial)
     digest=hash(patch)
     if(resume)check(digest===resume.approval.digest,'Continuation patch changed')
     record('candidate.patch',patch)

@@ -65,7 +65,9 @@ const mockOps=()=>({
     if(args[0]==='/checks/probe.py')return {code:0,out:'4 independent examples passed',err:''}
     const red=args.at(-1)!=='tests.test_scale' && read(join(dir,'code/scale.py')).includes('if not factor')
     const id='test_zero ('+args.at(-1)+'.Example)'
-    return {code:red?1:0,err:'',out:id+' ... '+(red?'FAIL\nFAIL: '+id+'\n    self.assertEqual(scale(7, 0), 0)\nAssertionError: 7 != 0':'ok')+
+    const file=args.at(-1).replaceAll('.','/')+'.py'
+    const traceback='\nTraceback (most recent call last):\n  File "/code/'+file+'", line 6, in test_zero\n    self.assertEqual(scale(7, 0), 0)\nAssertionError: 7 != 0'
+    return {code:red?1:0,out:'',err:id+' ... '+(red?'FAIL\nFAIL: '+id+traceback:'ok')+
       '\nRan 1 test in 0.1s\n'+(red?'FAILED (failures=1)':'OK')}
   }
 })
@@ -126,7 +128,7 @@ test('scoped query and one human-approved resume reuse the exact ticket, baselin
   fs.mkdirSync(revisions,{recursive:true})
   const file=join(revisions,r.run+'-1.json')
   const rev={parent:r.digest,note:'isolated fixture',edits:[
-    {path:'tests/test_'+a.slug.replace('-','_')+'.py',before:'scale(7, 0)',after:'scale(9, 0)'}]}
+    {path:'tests/test_'+a.slug.replace('-','_')+'.py',before:'import unittest',after:'# revised test\nimport unittest'}]}
   fs.writeFileSync(file,JSON.stringify(rev),{flag:'wx'})
   const beforePreview=[read(r.ticket),read(join(r.dir,'hashes.json')),fs.readdirSync(revisions)]
   const noOps={verify:()=>assert.fail('preview ran tests'),implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC')}
@@ -455,4 +457,69 @@ test('native outbound filter blocks structured secret fields before Pi or PTC',a
   assert(!fs.existsSync(join(r.dir,'review-input.txt')))
   assert(!fs.existsSync(join(r.dir,'candidate.patch')))
   assert(!JSON.stringify(r).includes(key))
+})
+
+test('formal RED is the exact approved traceback, never a different input or stdout',async()=>{
+  const ops=mockOps()
+  for(const variant of ['different input','forged stdout']){
+    const r=await run(demo(),async()=>true,{...ops,verify:async(d,args)=>{
+      const v=await ops.verify(d,args)
+      if(v.code!==1)return v
+      if(variant==='different input')return {...v,err:v.err.replaceAll('7','9')}
+      return {...v,err:v.err.replace('AssertionError: 7 != 0','AssertionError'),
+        out:'    self.assertEqual(scale(7, 0), 0)\nAssertionError: 7 != 0\n'}
+    }})
+    assert.equal(r.status,'BLOCKED',variant)
+    assert.equal(r.phase,'red')
+  }
+})
+
+test('editing native approval history before dispatch cannot seal a new successful record',async()=>{
+  let dir,sent=0
+  const ops=mockOps()
+  const r=await run(demo(),async()=>true,{...ops,verify:async(d,args)=>{
+    dir=d
+    fs.appendFileSync(join(dir,'events.jsonl'),'{"step":"decision","granted":true}\n')
+    return ops.verify(d,args)
+  },implement:async p=>{sent++;return fakePi(p)}})
+  assert.equal(sent,0)
+  assert.equal(r.status,'BLOCKED')
+  assert.match(r.detail,/events.jsonl/)
+  assert.equal(inspect(r.run,origin).state.proof,false)
+})
+
+test('PTC duplicate receipt and copies in another attempt count once, missing financial sources stay visible',async()=>{
+  const session='single-review'
+  const row=n=>'PAES_METER '+JSON.stringify({session,usage:{totalTokens:n}})
+  const response=err=>local.parseReview({out:JSON.stringify({type:'final',sessionId:session}),err,code:1})
+  const r=await run(demo(),async()=>true,{...mockOps(),review:async()=>response(row(87)+'\n'+row(87))})
+  assert.equal(inspect(r.run,origin).state.usage.ptc,87)
+  assert.equal(response(row(87)+'\n'+row(88)).meta.tokens,null)
+  const next=join(r.dir,'resume-1')
+  fs.mkdirSync(next)
+  fs.writeFileSync(join(next,'events.jsonl'),'{"step":"ptc-dispatched"}\n')
+  fs.copyFileSync(join(r.dir,'ptc-usage.json'),join(next,'ptc-usage.json'))
+  const status=statusText(r.run,origin)
+  assert.match(status,/PTC 87/)
+  assert.match(status,/账单缺项.*pi-usage.*ptc-usage/)
+  const calls=Array(25).fill(1)
+  fs.writeFileSync(join(next,'pi-usage.json'),JSON.stringify({tokens:25,turns:calls}))
+  fs.appendFileSync(join(next,'events.jsonl'),'{"step":"pi-dispatched"}\n')
+  assert.match(statusText(r.run,origin),/省略 7.*证据/)
+})
+
+test('new dependency in approved code stops before candidate tests or outbound review',async()=>{
+  const ops=mockOps()
+  const r=await run(demo(),async()=>true,{...ops,implement:async p=>{
+    const reply=await fakePi(p)
+    const body=JSON.parse(reply.text)
+    body.edits[0].after='import decimal, unapproved_vendor as vendor\n    return value * factor'
+    reply.text=JSON.stringify(body)
+    return reply
+  }})
+  assert.equal(r.status,'BLOCKED')
+  assert.match(r.detail,/Pending approval.*unapproved_vendor/)
+  assert(!fs.existsSync(join(r.dir,'red.log')))
+  assert(!fs.existsSync(join(r.dir,'review-input.txt')))
+  assert.equal(read(join(r.dir,'code/scale.py')),read(join(rootFor('demo'),'scale.py')))
 })

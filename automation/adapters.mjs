@@ -1,9 +1,9 @@
-import {count} from './usage.mjs'
+import {count,turnUsage} from './usage.mjs'
 import {spawn} from 'node:child_process'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import fs from 'node:fs'
-import {here, runtime, compose, check, clean, read, rootFor, sourceAllowed, inside, hash, save} from './projects.mjs'
+import {here, runtime, compose, check, clean, read, rootFor, sourceAllowed, demoFiles, inside, hash, save} from './projects.mjs'
 
 const docker='C:/Program Files/Docker/Docker/resources/bin/docker.exe'
 const git='D:/Git/cmd/git.exe'
@@ -67,7 +67,7 @@ const gitRead=async(root,args,signal)=>{
   return r.out
 }
 export async function filesOf(project,signal) {
-  if(project==='demo') return ['scale.py','offset.py','tests/test_scale.py','tests/__init__.py']
+  if(project==='demo') return [...demoFiles]
   const root=rootFor(project)
   const tracked=await gitRead(root,['ls-files','-z','--cached'],signal)
   const extra=await gitRead(root,['ls-files','-z','--others','--exclude-standard','--','shared','tests'],signal)
@@ -148,18 +148,15 @@ export function parsePi({out,code},provider='openai-codex',model='gpt-6.2-sol') 
   const events=out.trim().split(/\r?\n/).filter(Boolean).map(jsonOnly)
   const turns=events.filter(e=>e.type==='message_end'&&e.message?.role==='assistant')
   const message=turns.at(-1)?.message
-  const billed=new Map()
+  const billed=[]
   for(const {message:m} of turns){
     const u=m.usage
     const fields=[u?.input,u?.output,u?.cacheRead??0,u?.cacheWrite??0]
     const n=count(u?.totalTokens)?u.totalTokens:fields.every(count)?fields.reduce((s,v)=>s+v,0):null
     // Equal counts without an ID may represent different calls.
-    const id=m.responseId||m.id||Symbol()
-    billed.set(id,billed.has(id)&&billed.get(id)!==n?null:n)
+    billed.push({id:m.responseId||m.id,tokens:n})
   }
-  const counts=[...billed.values()]
-  const tokens=counts.length&&counts.every(count)?counts.reduce((s,n)=>s+n,0):null
-  const meta={provider:message?.provider,model:message?.model,turns:counts,tokens,stop:message?.stopReason,code}
+  const meta={provider:message?.provider,model:message?.model,...turnUsage('pi',billed),stop:message?.stopReason,code}
   const valid=code===0 && turns.length===1 && meta.provider===provider && meta.model===model &&
     meta.stop==='stop' && events.some(e=>e.type==='agent_end') && !events.some(e=>['tool_execution_start','auto_retry_start'].includes(e.type))
   return {meta,valid,text:valid?message.content.filter(c=>c.type==='text').map(c=>c.text).join(''):''}
@@ -175,6 +172,24 @@ export async function implement(prompt,signal) {
   return parsePi(r)
 }
 
+// Static audit only. No source mount, network, credentials or execution of project code.
+export async function checkImports(manifest,prior,out,signal){
+  const name='paes-imports-'+randomUUID()
+  const input=JSON.stringify({
+    local:[...new Set(Object.keys(manifest).filter(f=>f.endsWith('.py')).map(f=>f.split('/')[0].replace(/\.py$/,'')))],
+    changes:[...out].map(([file,text])=>[prior.get(file),text])
+  })
+  const result=await once(['run','--rm','-i','--name',name,'--pull','never','--network','none','--read-only',
+    '--user','65534:65534','--cap-drop','ALL','--security-opt','no-new-privileges',
+    '--pids-limit','16','--cpus','1','--memory','256m','--log-driver','none','--entrypoint','/usr/bin/timeout',
+    imageTest,'15s','/opt/sit-venv/bin/python3','-I','-S','-B','-c',read(join(here,'check_imports.py'))],
+    {input,signal,limit:30000,max:16384},name)
+  check(result.code===0,'Cannot confirm candidate dependencies or Python syntax')
+  const pending=jsonOnly(result.out)
+  check(Array.isArray(pending),'Invalid dependency report')
+  if(pending.length)throw Error('Pending approval for dependency: '+clean(pending.join(', ')))
+}
+
 export async function verify(dir,args,signal) {
   check(hash(fs.readFileSync(compose))===testPolicy,'Docker policy requires revalidation')
   const name='paes-verify-'+randomUUID()
@@ -188,9 +203,8 @@ export function parseReview({out,err,code}) {
   const usage=err.split(/\r?\n/).filter(l=>l.startsWith('PAES_METER ')).map(l=>jsonOnly(l.slice(11)))
   const meta={code,session:final?.sessionId,profile:'paes-ptc-once',stop:final?.reason?.kind,
     model:usage[0]?.model,provider:usage[0]?.provider,
-    turns:usage.map(m=>m.usage?.totalTokens??null),
-    tokens:usage.length && usage.every(m=>count(m.usage?.totalTokens)) ?
-      usage.reduce((n,m)=>n+m.usage.totalTokens,0) : null}
+    // paes-ptc-once allows exactly one model request per independent session.
+    ...turnUsage('ptc',usage.map(m=>({id:m.session,tokens:m.usage?.totalTokens})))}
   const valid=code===0 && final?.type==='final' && meta.stop==='completed' &&
     events.some(e=>e.type==='session'&&e.sessionId===meta.session) &&
     !events.some(e=>e.type==='error'||e.type==='tool_call') && usage.length===1 && usage[0].session===meta.session

@@ -18,6 +18,7 @@
 !/automation/*.mjs
 !/automation/review.ps1
 !/automation/verify_artifacts.py
+!/automation/check_imports.py
 !/automation/demo/
 /automation/demo/*
 !/automation/demo/probe.py

@@ -45,8 +45,9 @@ export function inside(base, rel) {
   return p
 }
 const permitted = /^(?:(?:core|map_pipeline|path_planner|path_postprocess|shared|tests|tools|motion_control|configs?|configurations)\/[\p{L}0-9._/-]+\.(?:py|ya?ml|json|csv)|tests\/fixtures\/[\p{L}0-9._/-]+\.(?:png|bmp|jpe?g)|main\.py)$/u
+export const demoFiles=Object.freeze(['scale.py','offset.py','tests/test_scale.py','tests/__init__.py'])
 export function sourceAllowed(project, file) {
-  if (project === 'demo') return ['scale.py','offset.py','tests/test_scale.py','tests/__init__.py'].includes(file)
+  if (project === 'demo') return demoFiles.includes(file)
   return project==='sit' && permitted.test(file) && !/(?:^|\/)(?:venv|__pycache__|credentials?|secrets?|auth|private|keys?|tokens?|password)(?:[./_-]|$)/i.test(file)
 }
 export function editable(project, file) {

@@ -1,14 +1,27 @@
 // Only count provider receipts. A DSH projection is the session total, never a delta.
 import fs from 'node:fs'
-import {inside,read} from './projects.mjs'
+import {inside,read,hash} from './projects.mjs'
 
 export const count=n=>Number.isSafeInteger(n)&&n>=0
+export function turnUsage(role,entries){
+  const billed=new Map()
+  for(const {id,tokens} of entries){
+    const key=typeof id==='string'&&id?hash(role+' '+id):Symbol()
+    const conflict=billed.has(key)&&billed.get(key)!==tokens
+    billed.set(key,conflict||!count(tokens)?null:tokens)
+  }
+  const turns=[...billed.values()]
+  const total=turns.reduce((s,n)=>s+n,0)
+  return {turns,turnKeys:[...billed.keys()].map(k=>typeof k==='symbol'?null:k),
+    tokens:turns.length&&turns.every(count)&&count(total)?total:null}
+}
+
 const roles={pi:'Pi',ptc:'PTC',codex:'Codex'}
 const label=s=>typeof s==='string'&&/^[\w.-]{1,48}$/.test(s)
 export function bill(path,records,origin,cap){
   const u={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0,codex:0,cap,
-    missing:[],requests:[],periods:[],fees:{},subscriptionUnits:null}
-  const periods=new Map()
+    missing:[],financialGaps:['DSH 订阅/API'],requests:[],periods:[],fees:{},subscriptionUnits:null}
+  const periods=new Map(),seen=new Map()
   let prior=0
   for(const [i,events] of records.entries()){
     const dir=path[i], receipts=new Map()
@@ -36,20 +49,34 @@ export function bill(path,records,origin,cap){
       let data
       try{data=JSON.parse(read(inside(dir,name)))}catch{u.missing.push(name);continue}
       const turns=Array.isArray(data?.turns)?data.turns:[data?.tokens]
-      let known=0
-      for(const tokens of turns){
-        u.requests.push({role,tokens:count(tokens)?tokens:null})
+      const source=i?'resume-'+i+'/'+name:name
+      let known=0,added=0
+      for(const [index,tokens] of turns.entries()){
         if(count(tokens))known+=tokens
+        const key=data?.turnKeys?.[index]
+        if(key){
+          if(seen.has(key)){
+            if(seen.get(key)!==tokens)u.missing.push(source+' conflict')
+            continue
+          }
+          seen.set(key,tokens)
+        }
+        added++
+        u.requests.push({role,tokens:count(tokens)?tokens:null})
+        if(count(tokens))u[role]+=tokens
       }
-      if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens)u.missing.push(name)
-      u[role]+=known
+      if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens)u.missing.push(source)
+      if(!added)continue
+      if(added!==turns.length){u.financialGaps.push(source+' overlap');continue}
       const p=data?.period
       if(label(p?.account)&&label(p.window)&&count(p.remaining))
         periods.set(p.account+'/'+p.window,{account:p.account,window:p.window,remaining:p.remaining})
       if(count(data?.subscriptionUnits))u.subscriptionUnits=(u.subscriptionUnits??0)+data.subscriptionUnits
+      else u.financialGaps.push(source+' 订阅')
       const fee=data?.apiFee
       if(/^[A-Z]{3}$/.test(fee?.currency)&&count(fee.micros))
         u.fees[fee.currency]=(u.fees[fee.currency]??0)+fee.micros
+      else u.financialGaps.push(source+' API')
     }
   }
   if(!count(u.root)||u.root<prior)u.missing.push('DSH session')
@@ -61,6 +88,11 @@ export function bill(path,records,origin,cap){
   return u
 }
 
+function limited(items,max){
+  const rest=items.length-max
+  return items.slice(0,max).join('，')+(rest>0?'（省略 '+rest+' 项，详见证据目录）':'')
+}
+
 export function usageRows(u){
   const fees=Object.entries(u.fees).map(([currency,n])=>n/1e6+' '+currency)
   const requests=u.requests.map(r=>roles[r.role]+' '+(r.tokens??'未知'))
@@ -68,8 +100,9 @@ export function usageRows(u){
     'DSH '+(u.root??'未知')+'（含缓存读取 '+(u.cached??'未知')+'） · Pi '+u.pi+' · PTC '+u.ptc+' · Codex '+u.codex,
     '累计 '+(u.total??'待对账，已知 '+u.known)+' / '+(u.cap??'未知')+' Token · '+
       (u.remaining<0?'超出 '+(-u.remaining):'余量 '+(u.remaining??'未知')),
-    '单次请求（主会话仅有累计） '+(requests.slice(-20).join('，')||'无已知记录'),
-    ...(u.missing.length?['缺失或冲突 '+u.missing.slice(0,10).join(', ')]:[]),
+    '单次请求（主会话仅有累计） '+(limited(requests,20)||'无已知记录'),
+    ...(u.missing.length?['缺失或冲突 '+limited(u.missing,10)]:[]),
+    '账单缺项 '+limited(u.financialGaps,10),
     '账户周期余量 '+(u.periods.map(p=>p.account+'/'+p.window+' '+p.remaining).join('，')||'未知'),
     '订阅用量 '+(u.subscriptionUnits??'未知')+' · API 实付 '+(fees.join('，')||'未知')+'（仅部分记录，未覆盖的账单未知）'
   ]

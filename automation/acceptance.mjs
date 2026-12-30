@@ -39,19 +39,20 @@ export function scanTests(r,red=false){
 
 // Match the agreed failure in the target traceback, never a stray AssertionError in stdout.
 export function targetFailures(result,module,rules){
-  const text=(result.err+'\n'+result.out).replaceAll('\r\n','\n')
+  const text=result.err.replaceAll('\r\n','\n')
   const failures=[]
   for(const block of text.split(/^FAIL: /m).slice(1)){
-    const [id,...lines]=block.split('\n')
+    const [id,...lines]=block.split('\n\n')[0].split('\n')
     failures.push(id)
-    check(id.startsWith(rules.redTest+' ('+module+'.')&&lines.some(l=>l.startsWith('AssertionError:')),
-      'Unexpected failure outside target assertion')
-    const idx=lines.findIndex(l=>l.startsWith('AssertionError:'))
+    const trace=lines.indexOf('Traceback (most recent call last):')
+    const idx=lines.findIndex(l=>/^AssertionError(?::|$)/.test(l))
     const source=lines[idx-1]?.trim()
-    if(rules.probe){
-      const value=/^self\.assertEqual\(scale\(([1-9]\d*),\s*0\),\s*0\)$/.exec(source)?.[1]
-      check(value&&lines[idx]==='AssertionError: '+value+' != 0','Unrelated demo target assertion')
-    }else check(source===rules.redAssertion||lines[idx].includes(rules.redAssertion),'Missing contracted target assertion')
+    const location='File "/code/'+module.replaceAll('.','/')+'.py", line '
+    check(id.startsWith(rules.redTest+' ('+module+'.')&&trace>=0&&idx>trace+2&&
+      lines.slice(trace+1,idx).some(l=>l.trim().startsWith(location)&&l.endsWith(' in '+rules.redTest)),
+      'Unexpected failure outside target assertion')
+    if(rules.probe)check(source===rules.redAssertion&&lines[idx]==='AssertionError: 7 != 0','Unrelated demo target assertion')
+    else check(source===rules.redAssertion||lines[idx].includes(rules.redAssertion),'Missing contracted target assertion')
   }
   check(failures.length>0,'Missing target failure')
   return failures

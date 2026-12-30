@@ -1,19 +1,25 @@
 // Loaded only from the disposable, credential-free profiles created by test-dsh.mjs.
 import {LlmAdapter} from '../runtime/dsh-v1/app/node_modules/@deepseek-ai/dsh-llm/lib/index.js'
+import {apply as registerCommands} from './commands.mjs'
 import {demo} from './fixture.mjs'
 import {runtime,check} from './projects.mjs'
 import {join} from 'node:path'
 export const name='paes-fixture'
-export const inject=['llm']
+export const inject=['llm','sessionProjections']
 export function apply(ctx){
   const which=process.env.PAES_TEST_MODE
   check(['root','ptc'].includes(which) && process.env.DSH_HOME.startsWith(join(runtime,'temp','fixture-'))
     && process.env.DSH_HOME.endsWith(which),'Test profiles only')
   const task=demo()
-  let n=0,approvals=0,scope=false
+  let n=0,approvals=0,scope=false,agent
+  // Headless has no Web command bar. Exercise its registered handlers with the actual root session and IPC.
+  const handlers=new Map()
+  if(which==='root')registerCommands({sessionProjections:ctx.sessionProjections,
+    commands:{register:cmd=>handlers.set(cmd.name,cmd.handler)}})
   if(which==='root')ctx.on('approval/request',async req=>{
     process.stderr.write('FIXTURE APPROVAL '+req.toolName+'\n')
     if(!scope && req.toolName==='paes_scope' && req.callId==='fixture-scope' && req.reason.includes('demo')){
+      agent=req.agent
       scope=true
       return 'allowed-once'
     }
@@ -44,6 +50,11 @@ export function apply(ctx){
           text=JSON.stringify({verdict:'approve',coverage:'demo fixture',summary:'OFFLINE SIMULATION ONLY',
             limitations:'No account or model invoked',findings:[],patch_sha256:sha})
         }else{
+          const query=()=>handlers.get('paes-status')({agent,rawInput:task.slug,commandId:'cmd-status',signal:new AbortController().signal})
+          const status=await query()
+          check(status.kind==='success'&&status.text.includes('累计 144 / 30000')&&
+            status.text.includes('WAIT_FINAL_APPROVAL')&&(await query()).text===status.text,'Read-only command failed')
+          process.stderr.write('FIXTURE STATUS 144\n')
           text=content.includes('WAIT_FINAL_APPROVAL') && approvals===2?'fixture-ok':'fixture-failed'
         }
         yield {type:'block-start',index:0,blockType:'text'}

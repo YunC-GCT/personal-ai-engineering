@@ -78,6 +78,8 @@ console.log('Unbilled demo only',work)
   assert.equal(result.usage.pi,123)
   assert.equal(result.usage.ptc,7)
   assert(root.out.includes('fixture-ok'))
+  assert.match(root.err,/FIXTURE STATUS 144/)
+  assert.equal(root.err.split('FIXTURE root ').length-1,3)
   const files=JSON.parse(read(join(result.dir,'hashes.json')))
   for(const [path,digest] of Object.entries(files)) {
     const {hash}=await import('./projects.mjs')
