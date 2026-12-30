@@ -107,7 +107,7 @@ export async function patchCheck(dir,patch,signal) {
   const r=await exec(git,['-c','core.autocrlf=false','apply','--check','--whitespace=nowarn','-'],{cwd:dir,input:patch,signal})
   check(r.code===0,'git apply --check rejected the proposal')
 }
-async function engine(args,opts){return exec(docker,[...context,...args],opts)}
+export async function engine(args,opts){return exec(docker,[...context,...args],opts)}
 export async function checkLocal(signal,verificationOnly=false) {
   check(hash(fs.readFileSync(compose))===testPolicy,'Docker policy requires revalidation')
   for(const id of verificationOnly?[imageTest]:[imageTest,piImage]){

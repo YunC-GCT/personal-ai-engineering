@@ -1,0 +1,176 @@
+// Pi SDK operations run in a disposable, credential-free Python workspace.
+// No provider, CLI login state, repository or evidence mount is present here.
+import {randomUUID} from 'node:crypto'
+import {join,resolve} from 'node:path'
+import {engine,jsonOnly} from './adapters.mjs'
+import {check,read,inside,hash,clean,validate,applyEdits,runtime,sourceAllowed} from './projects.mjs'
+
+const image='sha256:a630a63cdb314e2d138a2fca3e375e319e8568346ffafac5b980f888630ac4f1'
+const worker='65534:65534',owner='65533:65533'
+
+function inputs(request,code,manifest){
+  const test=validate(request)
+  const writable=[...request.files,test]
+  const files=new Map()
+  for(const f of new Set([...request.context,...writable])){
+    inside(code,f)
+    check((f===test||sourceAllowed(request.project,f))&&f.endsWith('.py'),'Development needs explicit full Python modules')
+    const text=Object.hasOwn(manifest,f)?clean(read(inside(code,f))):''
+    check(Object.hasOwn(manifest,f)?hash(text)===manifest[f]:writable.includes(f),
+      'Missing or changed development input')
+    files.set(f,text)
+  }
+  check(JSON.stringify([...files]).length<2000000,'Development scope too large')
+  return {test,writable,files}
+}
+
+// The setup user owns all directories. The worker can only change pre-created module slots.
+const python=['/usr/local/bin/python','-I','-S','-B','-c']
+const seed=`import json,sys,pathlib
+for path,text,allowed in json.load(sys.stdin):
+    p=pathlib.Path(path)
+    p.parent.mkdir(parents=True,exist_ok=True)
+    with p.open('x',encoding='utf8') as f:
+        f.write(text)
+    p.chmod(0o666 if allowed else 0o444)`
+const freeze=`import json,sys,stat,pathlib
+files={}
+folders=[]
+for p in pathlib.Path('.').rglob('*'):
+    s=p.lstat()
+    if stat.S_ISDIR(s.st_mode):
+        folders.append(str(p))
+        continue
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_size>512000: sys.exit(2)
+    p.chmod(0o444)
+    files[str(p)]=p.read_bytes().decode('utf8')
+print(json.dumps([folders,files],ensure_ascii=False))`
+
+async function piTools(run,scope,signal){
+  const pkg='D:/pi/node_modules/@earendil-works/pi-coding-agent'
+  check(jsonOnly(read(join(pkg,'package.json'))).version==='1.12.0','Pi SDK version needs verification')
+  const pi=await import('file:///'+pkg+'/dist/core/tools/index.js')
+  // A private virtual name for Pi's mutation queue. Never use the project as SDK cwd.
+  const cwd=resolve(runtime,'temp','virtual-'+randomUUID())
+  const paths=new Map([...scope.files.keys()].map(f=>[join(cwd,f),f]))
+  const file=p=>{check(paths.has(p),'Path not granted');return paths.get(p)}
+  const operations={
+    access:async p=>{file(p)},
+    readFile:async p=>{
+      const r=await run(['cat','--',file(p)])
+      check(r.code===0,'Cannot read development file')
+      return Buffer.from(r.out)
+    },
+    mkdir:async()=>{}, // Parents are provisioned before any tool runs.
+    writeFile:async(p,content)=>{
+      const f=file(p)
+      check(scope.writable.includes(f),'Read only module')
+      const r=await run(['tee','--',f],clean(content))
+      check(r.code===0,'Write denied')
+    },
+    exec:async(command,_,{onData,timeout=10})=>{
+      check(Number.isSafeInteger(timeout)&&timeout>0&&typeof command==='string'&&command.length<=8000,'Invalid Shell parameters')
+      const r=await run(['/bin/bash','--noprofile','--norc','-c','--',command],'',worker,12000,Math.min(timeout,10)*1000)
+      onData(Buffer.from(r.out+r.err))
+      return {exitCode:r.code}
+    }
+  }
+  const tools=new Map(['read','write','edit','bash'].map(name=>[
+    name,pi.createTool(name,cwd,{[name]:{operations,exposeSessionEnvironment:false}})]))
+  // Pi 1.12 grep operations still spawn local rg. Replace the entire execution endpoint.
+  tools.set('grep',{...pi.createGrepTool(cwd),execute:async(_id,{pattern,path='.'})=>{
+    const r=await run(['grep','-rnF','--',pattern,path])
+    check(r.code===0||r.code===1,'Container search failed')
+    return {content:[{type:'text',text:r.out||'No matches'}]}
+  }})
+  return async(name,args)=>{
+    const tool=tools.get(name)
+    check(tool,'Unsupported Pi tool. No host fallback.')
+    const path=args.path??'.'
+    if(name==='grep')check((path==='.'||scope.files.has(path))&&typeof args.pattern==='string'&&
+      Object.keys(args).every(k=>['pattern','path'].includes(k)),'Unsupported search scope or option')
+    else if(name!=='bash')check(scope.files.has(path),'Path not granted')
+    const result=await tool.execute(randomUUID(),args,signal)
+    clean(JSON.stringify(result))
+    return result
+  }
+}
+
+async function inspectBoundary(id,signal){
+  const r=await engine(['inspect','--type','container',id],{signal})
+  check(r.code===0,'Development inspection failed')
+  const [{HostConfig:h,Config:c,Mounts,State}]=jsonOnly(r.out)
+  const environment={id,image:c.Image,network:h.NetworkMode,user:c.User,readOnly:h.ReadonlyRootfs,
+    privileged:h.Privileged,mounts:Mounts.map(m=>m.Destination),tmpfs:Object.keys(h.Tmpfs).sort(),
+    cpu:h.NanoCpus/1e9,memory:h.Memory,pids:h.PidsLimit}
+  check(State.Running&&c.Image===image&&h.NetworkMode==='none'&&c.User===worker&&!h.Privileged&&
+    h.ReadonlyRootfs&&h.CapDrop.includes('ALL')&&h.SecurityOpt.includes('no-new-privileges')&&
+    !Mounts.length&&environment.tmpfs.join(',')==='/tmp,/work'&&environment.cpu===1&&
+    h.Memory===384*1024*1024&&h.MemorySwap===h.Memory&&h.PidsLimit===48,'Development boundary mismatch')
+  return environment
+}
+
+export async function develop({request,code,manifest,signal},driver){
+  signal?.throwIfAborted()
+  const scope=inputs(request,code,manifest)
+  const stop=new AbortController()
+  const lifetime=AbortSignal.timeout(110000)
+  signal=AbortSignal.any([signal,lifetime,stop.signal].filter(Boolean))
+  const name='paes-dev-'+randomUUID()
+  const start=await engine(['run','-d','--name',name,'--rm','--pull','never','--network','none','--read-only',
+    '--user',worker,'--cap-drop','ALL','--security-opt','no-new-privileges','--log-driver','none',
+    '--pids-limit','48','--cpus','1','--memory','384m','--memory-swap','384m',
+    '--tmpfs','/work:rw,noexec,nosuid,nodev,size=16m,uid=65533,gid=65533,mode=0755',
+    '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777','--workdir','/work',
+    '-e','PYTHONDONTWRITEBYTECODE=1','-e','HOME=/tmp','--entrypoint','/bin/sleep',image,'120'],{limit:15000})
+  const id=start.out.trim()
+  check(start.code===0&&/^[a-f0-9]{64}$/.test(id),'Development container unavailable')
+  const run=async(args,input='',user=worker,max=2500000,ms=15000)=>{
+    const deadline=AbortSignal.timeout(ms)
+    try{
+      return await engine(['exec','-i','--user',user,id,...args],
+        {input,max,signal:AbortSignal.any([signal,deadline]),limit:ms+2000})
+    }catch(err){
+      const problem=deadline.aborted?Error('Development command time limit exceeded'):err
+      stop.abort(problem)
+      throw problem
+    }
+  }
+  try{
+    const environment=await inspectBoundary(id,signal)
+    const entries=[...scope.files].map(([f,text])=>[f,text,scope.writable.includes(f)])
+    const setup=await run([...python,seed],JSON.stringify(entries),owner)
+    check(setup.code===0,'Development setup failed')
+    const tools=await piTools(run,scope,signal)
+    const aborted=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+    signal.throwIfAborted()
+    const called=[]
+    const call=async(name,args)=>{
+      const result=await tools(name,args)
+      called.push(name)
+      return result
+    }
+    const receipt=await Promise.race([driver(call,scope.test),aborted])
+    signal.throwIfAborted()
+    const frozen=await run([...python,freeze],'',owner)
+    check(frozen.code===0,'Unsafe development snapshot')
+    const [folders,exported]=jsonOnly(frozen.out)
+    for(const dir of folders)check([...scope.files.keys()].some(p=>p.startsWith(dir+'/')),'Unexpected development directory')
+    check(Object.keys(exported).length===scope.files.size,'Unexpected development files')
+    const edits=[]
+    for(const [path,before] of scope.files){
+      check(Object.hasOwn(exported,path),'Missing development file')
+      const after=exported[path]
+      if(before===after)continue
+      check(scope.writable.includes(path),'Protected module changed')
+      edits.push({path,before,after})
+    }
+    const {patch,out}=applyEdits(code,request.files,scope.test,edits)
+    for(const [path,text] of out)check(text===exported[path],'Export would change candidate contents')
+    return {edits,digest:hash(patch),receipt,environment,tools:called}
+  }finally{
+    stop.abort()
+    const removed=await engine(['rm','-f',id])
+    check(removed.code===0,'Verify development container cleanup')
+  }
+}

@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto'
 import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest} from './projects.mjs'
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.mjs'
 export {scanTests}
+import {develop} from './development.mjs'
 import {bill} from './usage.mjs'
 import {admit,dispatch,budgetPolicy} from './budget.mjs'
 import * as local from './adapters.mjs'
@@ -191,11 +192,14 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     check(material.length<=60000,'Shorten prompt excerpts')
     for(const f of a.files)check(!baseline.manifest[f]||a.context.some(x=>x.split(':')[0]===f),'Include source for '+f)
     if(resume)check(hash(material)===resume.approval.contextHash,'Approved context changed')
+    const development=!resume&&typeof ops.development==='function'
+    check(!development||origin.simulation===true,'Fixed development driver requires an offline ticket')
     const policy=resume?.policy??budgetPolicy(a,origin)
-    const version=hash(JSON.stringify({policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
-    const contract=spec(a,test,baseline.base,run,version)+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
-    record('contract.json',{...a,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
-    const piInput=resume?'':clean(piRequest(contract,material,test))
+    const version=hash(JSON.stringify({development,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
+    const toolScope=development?'\n离线 Pi SDK 工具使用 Shell 自测。断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。':''
+    const contract=spec(a,test,baseline.base,run,version)+toolScope+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
+    record('contract.json',{...a,development,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
+    const piInput=resume?'':development?clean(contract+'\n'+material):clean(piRequest(contract,material,test))
     const paths=[...(resume?.history??[]),dir]
     const ledger={policy,signal,usage:()=>bill(paths,paths.map(p=>read(inside(p,'events.jsonl')).trim().split('\n').map(JSON.parse)),origin,a.budget,policy.reserve),
       log,record:(name,meta)=>{record(name,meta);usage[name.split('-')[0]]=meta.tokens}}
@@ -205,7 +209,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       record('pi-input.txt',piInput)
       admit(ledger,'pi',piEstimate)
       phase='contract'
-      const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)))+
+      const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)))+toolScope+
         '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract
       await ask('批准本票、立票写入及一次 Pi 实施？\n'+baseScope+
         '\n本地预算限制（时间毫秒，金额为 CNY 百万分之一，周期池按 Token，输入输出为软估计，可能超出） '+JSON.stringify(policy)+
@@ -256,13 +260,19 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       record('baseline.log',resume.baselineLog)
       log('baseline-reused',summary.baseline)
     }else regression=await tests('baseline',a.regression,initial)
-    let proposed
+    let proposed,developmentDigest
     if(resume)proposed=resume.edits
     else{
       phase='pi'
       await local.checkDrift(a,baseline,test,signal)
       verifyInputs(initial)
-      const proposal=await dispatch(ledger,'pi',piEstimate,active=>ops.implement(piInput,active),{input:hash(piInput)})
+      const proposal=await dispatch(ledger,'pi',piEstimate,async active=>{
+        if(!development)return ops.implement(piInput,active)
+        const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:active},ops.development)
+        developmentDigest=report.digest
+        record('development.json',report)
+        return {...receipt,text:JSON.stringify({edits})}
+      },{input:hash(piInput)})
       check(proposal.valid,'Pi returned no verified final response. No retry.')
       verifyInputs(initial)
       const response=local.jsonOnly(clean(proposal.text))
@@ -273,6 +283,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     await local.checkImports(baseline.manifest,prior,out,signal)
     verifyInputs(initial)
     digest=hash(patch)
+    if(development)check(developmentDigest===digest,'Development candidate changed')
     if(resume)check(digest===resume.approval.digest,'Continuation patch changed')
     record('candidate.patch',patch)
     await local.patchCheck(code,patch,signal)

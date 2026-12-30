@@ -682,3 +682,150 @@ test('actual deadline, interrupted request and truncated completion never retry 
     assert.deepEqual([pi,ptc],[1,0])
   }
 })
+
+const inDocker={skip:!process.argv.includes('--docker')}
+const toolText=r=>r.content.map(c=>c.text).join('')
+async function developDemo(driver,options={}){
+  const {develop}=await import('./development.mjs')
+  const request=demo()
+  const code=fs.mkdtempSync(join(runtime,'temp','dev-'))
+  const {manifest}=await local.snapshot('demo',code)
+  const test=validate(request)
+  return develop({request,code,manifest,...options},tools=>driver(tools,test))
+}
+const changeScale=async(call,test)=>{
+  await call('edit',{path:'scale.py',edits:[{oldText:'return value if not factor else value * factor',newText:'return value * factor'}]})
+  await call('write',{path:test,content:'import unittest\nfrom scale import scale\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'})
+}
+
+test('Pi development SDK delegates search, read, edit, write and self-test, exporting only approved files',inDocker,async()=>{
+  const before=read(join(rootFor('demo'),'scale.py'))
+  let newTest
+  const result=await developDemo(async(call,test)=>{
+    newTest=test
+    assert.match(toolText(await call('grep',{pattern:'def scale'})),/scale.py:1:def scale/)
+    assert.equal(toolText(await call('read',{path:'scale.py'})).trim(),before.trim())
+    await changeScale(call,test)
+    const check=await call('bash',{command:'python -m unittest discover -s tests -v 2>&1 && echo DEV_TEST_OK'})
+    assert.equal(check.structuredContent.exit_code,0,toolText(check))
+    assert.match(toolText(check),/test_zero.*ok[\s\S]*DEV_TEST_OK/)
+  })
+  assert.deepEqual(result.edits.map(e=>e.path).sort(),['scale.py',newTest])
+  assert.match(result.edits[0].after,/return value \* factor/)
+  assert.equal(read(join(rootFor('demo'),'scale.py')),before)
+  assert(!fs.existsSync(join(rootFor('demo'),newTest)))
+})
+
+test('Pi development has no host fallback, credentials, network, repository, socket or writable controls',inDocker,async()=>{
+  const dir=fs.mkdtempSync(join(runtime,'temp','host-marker-'))
+  const marker=join(dir,'scale.py')
+  fs.writeFileSync(marker,'HOST_ONLY_76402')
+  const prior=process.env.PAES_SENTINEL
+  process.env.PAES_SENTINEL='NEVER_SEND_TEST_VALUE'
+  try{
+    const result=await developDemo(async(call,test)=>{
+      const sh=async command=>(await call('bash',{command})).structuredContent
+      assert.equal((await sh('echo "# CONTAINER_ONLY_891" >> scale.py')).exit_code,0)
+      for(const r of [await call('read',{path:'scale.py'}),await call('grep',{pattern:'ONLY_'}),
+        await call('bash',{command:'cat scale.py && python -c "import subprocess;subprocess.run([\'cat\',\'scale.py\'],check=True)"'})]){
+        assert.match(toolText(r),/CONTAINER_ONLY_891/)
+        assert.doesNotMatch(toolText(r),/HOST_ONLY_76402/)
+      }
+      await assert.rejects(call('find',{path:'.',pattern:'*'}),/Unsupported Pi tool/)
+      await assert.rejects(call('powershell',{command:'Get-Location'}),/Unsupported Pi tool/)
+      for(const path of [marker,'../scale.py','/etc/passwd','offset.py','/tmp/link']){
+        await assert.rejects(call('read',{path}),/not granted/)
+        await assert.rejects(call('write',{path,content:'overwrite'}),/not granted/)
+        await assert.rejects(call('grep',{path,pattern:'ONLY_'}),/scope/)
+      }
+      await assert.rejects(call('write',{path:'tests/test_scale.py',content:'bad'}),/Read only/)
+      for(const command of [
+        'cat /state/auth.json','cat /root/.pi/agent/auth.json','cat offset.py',
+        'test -S /var/run/docker.sock','test -e /run/desktop/mnt/host','test -d /work/.git',
+        'env | grep PAES_SENTINEL','cat /proc/1/environ | grep -a NEVER_SEND_TEST_VALUE',
+        'python -c "import socket;socket.create_connection((\'192.0.2.1\',443),1)"',
+        'echo x > tests/test_scale.py','echo x > ../rules.json','echo x > /checks/probe.py',
+        'echo x > /evidence/verification.json','chmod 666 tests/test_scale.py',
+        'ln -s /tmp /work/escape','ln -s /work/offset.py /tmp/link && cat /tmp/link'
+      ])assert.notEqual((await sh(command)).exit_code,0,command)
+      assert.equal((await sh('id -u')).output.trim(),'65534')
+      await changeScale(call,test)
+    })
+    assert.equal(read(marker),'HOST_ONLY_76402')
+    assert.equal(result.environment.network,'none')
+    assert.deepEqual(result.environment.mounts,[])
+    assert.deepEqual(result.environment.tmpfs,['/tmp','/work'])
+    assert.equal(result.environment.cpu,1)
+    assert.equal(result.environment.memory,384*1024*1024)
+    assert.equal(result.environment.pids,48)
+    assert.equal(result.environment.user,'65534:65534')
+    assert.equal(result.environment.readOnly,true)
+    assert.equal(result.environment.privileged,false)
+    console.log('Pi development isolation',result.environment)
+  }finally{
+    if(prior===undefined)delete process.env.PAES_SENTINEL
+    else process.env.PAES_SENTINEL=prior
+  }
+})
+
+test('Pi development rejects extra files, altered read-only modules and links injected before freeze',inDocker,async()=>{
+  for(const [inject,reason] of [
+    ['echo junk > unapproved.py',/Unexpected development/],
+    ['chmod u+w tests/test_scale.py && echo junk >> tests/test_scale.py',/Protected module/],
+    ['ln -s /tmp /work/link',/Unsafe development/],
+    ['mkdir injected',/Unexpected development/]
+  ]){
+    await assert.rejects(developDemo(async(call,test)=>{
+      await changeScale(call,test)
+      const id=toolText(await call('bash',{command:'hostname'})).trim()
+      assert.match(id,/^[0-9a-f]{12}$/)
+      const name=await local.engine(['inspect','--format','{{.Name}}',id])
+      assert.match(name.out,/^\/paes-dev-/)
+      const added=await local.engine(['exec','--user','65533:65533',id,'/bin/bash','-c',inject])
+      assert.equal(added.code,0,added.err)
+    }),reason)
+  }
+})
+
+test('Pi development deadline stops the entire workspace including descendants and forbids export',inDocker,async()=>{
+  let id
+  await assert.rejects(developDemo(async(call,test)=>{
+    await changeScale(call,test)
+    id=toolText(await call('bash',{command:'hostname'})).trim()
+    assert.match(id,/^[0-9a-f]{12}$/)
+    await call('bash',{command:'sleep 4 & wait',timeout:1})
+  }),/time limit|timed out/)
+  const left=await local.engine(['ps','-aq','--filter','id='+id])
+  assert.equal(left.code,0)
+  assert.equal(left.out.trim(),'')
+})
+
+test('approved ticket drives Pi development through the same serial delivery and freezes before formal Docker',inDocker,async()=>{
+  const a=demo(), approvals=[]
+  let dev=0
+  const ops={...local,checkLocal:s=>local.checkLocal(s,true),
+    implement:async()=>{throw Error('Wrong Pi worker')},
+    development:async(call,test)=>{
+      dev++
+      await changeScale(call,test)
+      const check=await call('bash',{command:'python -m unittest discover -s tests -q'})
+      assert.equal(check.structuredContent.exit_code,0)
+      return {valid:true,meta:{tokens:79}}
+    },review:fakeReview}
+  const rejected=await run(a,async()=>false,ops)
+  assert.equal(rejected.status,'BLOCKED')
+  assert.equal(dev,0)
+  const r=await run(a,async reason=>{approvals.push(reason);return true},ops)
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  assert.equal(dev,1)
+  assert.match(approvals[0],/Pi SDK.*Shell.*断网/)
+  const devReport=JSON.parse(read(join(r.dir,'development.json')))
+  assert.equal(devReport.digest,r.digest)
+  assert.equal(devReport.environment.network,'none')
+  assert.equal(devReport.environment.mounts.length,0)
+  assert.deepEqual(devReport.tools,['edit','write','bash'])
+  assert.equal(inspect(r.run,origin).state.usage.total,313)
+  assert.equal(inspect(r.run,origin).state.proof,true)
+  assert(local.piFlags.includes('--no-tools'))
+  console.log('Development ticket',r.run,r.digest)
+})
