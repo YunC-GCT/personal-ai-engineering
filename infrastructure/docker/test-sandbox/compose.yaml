@@ -1,0 +1,51 @@
+name: paes-tests
+services:
+  verify:
+    profiles: [manual]
+    # Local sit-ros2:humble-local image verified for the SIT integration.
+    image: "sha256:fd922ccac2d3bf7f9eb8822c0bac0909609ba89ae50a253654a0c5ac4b7a6acd"
+    pull_policy: never
+    network_mode: none
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 120
+    healthcheck:
+      disable: true
+    working_dir: /code
+    volumes:
+      - type: bind
+        source: "${PAES_TEST_DIR:?Set PAES_TEST_DIR to a prepared snapshot}/code"
+        target: /code
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PAES_TEST_DIR:?Set PAES_TEST_DIR to a prepared snapshot}/checks"
+        target: /checks
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=384m,mode=1777
+    # The outer operator chooses the Python test command, never the proposed patch.
+    entrypoint:
+      - /usr/bin/env
+      - -i
+      - PATH=/opt/sit-venv/bin:/usr/bin:/bin
+      - HOME=/tmp
+      - PYTHONUTF8=1
+      - PYTHONPATH=/code
+      - OPENBLAS_NUM_THREADS=1
+      - OMP_NUM_THREADS=1
+      - /usr/bin/timeout
+      - --signal=KILL
+      - 100s
+      - /opt/sit-venv/bin/python3
+      - -B
+      - -s
+    command: ["-I", "-c", "raise SystemExit('Explicit test command required')"]

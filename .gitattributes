@@ -1,0 +1,4 @@
+# Keep the exact bytes of existing files, especially SHA-256-pinned Docker policies.
+* -text whitespace=cr-at-eol
+*.md diff=markdown
+*.py diff=python

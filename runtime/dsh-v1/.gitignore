@@ -1,0 +1,4 @@
+# Local deployment. Exclude all runtime state, logs, plugins, credentials and inputs.
+*
+!.gitignore
+!使用与回滚.md

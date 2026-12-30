@@ -1,0 +1,198 @@
+// Session-scoped views over existing evidence. Only the interactive DSH command can approve a revision.
+import fs from 'node:fs'
+import {join} from 'node:path'
+import {app,runtime,inside,check,read,save,hash,clean,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
+import {deliver,ticketLocation,scanTests} from './delivery.mjs'
+import * as local from './adapters.mjs'
+
+const idPattern=/^\d{14}-[a-f0-9]{8}$/
+const json=p=>JSON.parse(read(p))
+const get=(dir,name)=>json(inside(dir,name))
+const has=(dir,name)=>fs.existsSync(inside(dir,name))
+const events=dir=>read(inside(dir,'events.jsonl')).trim().split('\n').filter(Boolean).map(JSON.parse)
+const hex=/^[0-9a-f]{64}$/
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+const count=n=>Number.isSafeInteger(n)&&n>=0
+function safeFile(path) {
+  const f=fs.lstatSync(path)
+  check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&f.size<4e6,'Unexpected evidence file')
+  return fs.readFileSync(path)
+}
+
+function findRun(ref,origin){
+  check(typeof ref==='string'&&/^[a-z0-9-]{0,64}$/.test(ref),'Use a run ID or ticket slug')
+  const base=inside(runtime,'workspace/deliveries')
+  const ids=idPattern.test(ref)?[ref]:fs.readdirSync(base).filter(s=>idPattern.test(s)).sort().reverse()
+  for(const id of ids){
+    const dir=inside(base,id)
+    if(!fs.existsSync(dir)||!has(dir,'events.jsonl'))continue
+    const first=events(dir)[0]
+    if(first?.origin?.session!==origin.session)continue
+    const contract=has(dir,'contract.json')?get(dir,'contract.json'):first
+    if(!ref||ref===id||ref===contract.slug)return {dir,run:id,contract}
+  }
+  throw Error('No matching run in this session. Open the original PAES chat.')
+}
+function validProof(dir){
+  if(!has(dir,'hashes.json'))return false
+  const map=get(dir,'hashes.json')
+  const required=['result.json','contract.json','baseline.json']
+  for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json'])
+    if(has(dir,f))required.push(f)
+  return required.every(f=>hex.test(map[f]))&&Object.entries(map).every(([name,digest])=>
+    hex.test(digest)&&hash(safeFile(inside(dir,name)))===digest)
+}
+
+export function inspect(ref,origin) {
+  const {dir,run,contract:c}=findRun(ref,origin)
+  const path=[dir]
+  while(path.length<=9&&has(dir,'resume-'+path.length))path.push(inside(dir,'resume-'+path.length))
+  const current=path.at(-1)
+  const result=has(current,'result.json')?get(current,'result.json'):null
+  const records=path.map(d=>has(d,'events.jsonl')?events(d):[])
+  const last=records.at(-1).at(-1)
+  const usage={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0}
+  const all=records.flat()
+  let unknown=!count(origin.tokens)
+  for(const [idx,d] of path.entries()){
+    for(const role of ['pi','ptc']){
+      const n=records[idx].filter(e=>e.step===role+'-dispatched').length
+      const u=has(d,role+'-usage.json')?get(d,role+'-usage.json'):null
+      if(n>1||n!==Number(!!u)||(u&&!count(u.tokens)))unknown=true
+      if(u&&count(u.tokens))usage[role]+=u.tokens
+    }
+  }
+  let cap=result?.usage?.softTarget??(has(current,'contract.json')?get(current,'contract.json').budget:c.budget)
+  // Old tickets quoted a remaining allowance after earlier turns. Never infer that offset from a model.
+  const offset=inside(runtime,'workspace/revisions/'+run+'-budget.json')
+  if(path.length===1&&!c.origin?.accounting&&fs.existsSync(offset)){
+    const entry=JSON.parse(safeFile(offset))
+    check(entry.proof===hash(read(inside(dir,'hashes.json')))&&entry.run===run&&
+      count(entry.previouslySpent)&&entry.previouslySpent<=origin.tokens-c.origin.tokens&&
+      entry.total===cap+entry.previouslySpent&&entry.total<=100000,'Invalid budget evidence')
+    cap=entry.total
+  }
+  usage.total=unknown?null:usage.root+usage.pi+usage.ptc
+  usage.cap=cap
+  usage.remaining=unknown||!count(cap)?null:cap-usage.total
+  const proof=!!result&&path.every(validProof)
+  const ticket=all.find(e=>e.step==='ticket')?.ticket
+  const phase=result?.phase??last?.phase??last?.step??'unknown'
+  const status=(!result||!proof||unknown)?'UNCONFIRMED':result.status
+  const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,detail:result?.detail,usage,
+    proof,dir:current,ticket,digest:result?.digest,merged:false,ptcSent:all.some(e=>e.step==='ptc-dispatched')}
+  return {state,c,result,path,all}
+}
+export function statusText(ref,origin,active=false){
+  const {state:s}=inspect(ref,origin),u=s.usage
+  const rows=[s.project+' / '+s.slug+' · '+s.run+' · 续验 '+s.attempt,
+    (active&&s.status==='UNCONFIRMED'?'运行中':s.status)+' / '+s.phase+(s.detail?' · '+s.detail:''),
+    'DSH '+(u.root??'未知')+'（含缓存读取 '+(u.cached??'未知')+'） · Pi '+u.pi+' · PTC '+u.ptc,
+    '累计 '+(u.total??'待对账')+' / '+(u.cap??'未知')+' Token · 余量 '+(u.remaining??'未知')+' · 费用另计',
+    s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
+    s.digest?'SHA-256 '+s.digest:'无已确认补丁',
+    s.proof?'证据摘要一致，未合并。':'结案或证据未确认，禁止重复派发。']
+  return rows.join('\n')
+}
+function planEdits(dir,a,test,patch,changes){
+  const diff=app('diff'),edits=[],seen=new Set()
+  for(const p of diff.parsePatch(patch)){
+    const f=p.newFileName?.slice(2)
+    check((a.files.includes(f)||f===test)&&p.newFileName==='b/'+f&&!seen.has(f),'Unexpected patch target')
+    seen.add(f)
+    const file=inside(dir,f)
+    const exists=fs.existsSync(file)
+    check(p.oldFileName===(exists?'a/'+f:'/dev/null'),'Base mismatch')
+    const before=exists?read(file):'',after=diff.applyPatch(before,p,{fuzzFactor:0})
+    check(typeof after==='string','Original patch no longer applies')
+    edits.push({path:f,before,after})
+  }
+  check(Array.isArray(changes)&&changes.length<=36,'Invalid revision')
+  const all=edits.concat(changes)
+  return {edits:all,...applyEdits(dir,a.files,test,all)}
+}
+
+export async function prepare(ref,origin,signal){
+  const {state:s,c,result,path,all}=inspect(ref,origin)
+  check(s.status==='BLOCKED'&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
+    ['red','green','regression','probe','code-approval','ptc'].includes(s.phase),'No confirmed pre-review checkpoint')
+  check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
+  check(s.attempt<9&&all.filter(e=>e.step==='pi-dispatched').length===1&&s.usage.pi>0,'Invalid proposal count')
+  check(c.run===s.run&&c.origin.session===origin.session&&result.run===s.run&&
+    result.dir===s.dir&&result.ticket===s.ticket&&result.digest===hash(safeFile(inside(s.dir,'candidate.patch'))),'Run binding changed')
+  const root=path[0], attempt=s.attempt+1
+  const ticket=inside(ticketLocation(c),'issues/01-'+c.slug+'.md')
+  const folder=ticketLocation(c)
+  check(fs.lstatSync(folder).isDirectory()&&!fs.lstatSync(folder).isSymbolicLink()&&ticket===s.ticket,'Tracker binding changed')
+  const ticketBody=safeFile(ticket).toString('utf8'),ticketHash=hash(ticketBody)
+  check(ticketBody.includes('PAES '+s.run+'，基线 '+c.base)&&ticketBody.includes(s.digest)&&
+    ticketBody.includes(s.dir)&&(!result.ticketHash||result.ticketHash===ticketHash)&&
+    /^Status: ready-for-human$/m.test(ticketBody),'Ticket changed or closed')
+  const spec=safeFile(inside(folder,'spec.md')).toString('utf8')
+  check(spec==='# '+c.title+'\n\n'+c.goal+'\n\n## 范围与验收\n\n'+c.contract+'\n','Original spec changed')
+  const baseline=get(root,'baseline.json')
+  const baseEvent=events(root).find(e=>e.step==='baseline')
+  const baselineLog=read(inside(root,'baseline.log'))
+  check(baseEvent?.exit===0&&baseEvent.sha256===hash(baselineLog)&&
+    same(baseEvent.tests,scanTests({code:0,out:baselineLog,err:''})),'Baseline tests unconfirmed')
+  const prior=get(root,'environment.json')
+  check(prior.compose===local.testPolicy&&prior.compose===c.locked&&
+    prior.imageTest===local.testImage&&baseline.base===c.base,'Verification environment changed')
+  const revisionRoot=inside(runtime,'workspace/revisions')
+  const basename=s.run+'-'+attempt
+  const source=inside(revisionRoot,basename+'.json')
+  const r=fs.existsSync(source)?JSON.parse(safeFile(source).toString('utf8')):{parent:s.digest,edits:[],note:'原差异，重新确认'}
+  check(r.parent===s.digest&&typeof r.note==='string'&&r.note.length<=800,'Revision has a different parent')
+  clean(r.note)
+  const accountCap=s.usage.cap
+  const a={project:c.project,slug:c.slug,goal:c.goal,title:c.title,regression:c.regression,
+    context:r.context??c.context,files:[...c.files,...(r.additionalFiles??[])],budget:accountCap}
+  const test=validate(a)
+  check(test===c.test&&s.usage.total!==null&&origin.tokens>=c.origin.tokens&&s.usage.total+1500<accountCap,'Insufficient budget or invalid test')
+  for(const name of a.context)check([...c.context.map(v=>v.split(':')[0]),...a.files].includes(name.split(':')[0]),'Context outside approved files')
+  await local.checkDrift(a,baseline,test,signal)
+  const src=rootFor(a.project)
+  const {edits,patch}=planEdits(src,a,test,read(inside(s.dir,'candidate.patch')),r.edits)
+  const digest=hash(patch)
+  if(digest===s.digest)check(s.phase==='code-approval'||s.phase==='ptc','Failed patch requires a revised candidate')
+  const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
+  const estimatedReserve=Math.ceil((patch.length+context.length+c.goal.length)/3)+2400
+  check(s.usage.total+estimatedReserve<=accountCap,'Not enough remaining budget for review')
+  const binding={session:origin.session,run:s.run,attempt,parent:s.digest,ticketHash,base:c.base,
+    proofs:path.map(d=>hash(read(inside(d,'hashes.json')))),files:a.files,context:a.context,contextHash:hash(context),
+    digest,accountCap,note:r.note,review:'deepseek-account/deepseek-flash, once',regression:a.regression}
+  const seal=hash(JSON.stringify(binding))
+  const preview=inside(revisionRoot,basename+'-'+seal.slice(0,16)+'.patch')
+  const details={...binding,seal,preview,spent:s.usage.total}
+  return {a,preview,patch,details,resume:{run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
+    ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
+    baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details}}
+}
+
+export async function resumeCommand(args,origin,signal,ops=local){
+  const {a,preview,patch,details:d,resume}=await prepare(args.ref,origin,signal)
+  const confirm=preview+'.json'
+  if(!args.seal){
+    fs.mkdirSync(inside(runtime,'workspace/revisions'),{recursive:true})
+    if(!fs.existsSync(preview))save(preview,patch)
+    if(!fs.existsSync(confirm))save(confirm,d)
+    check(hash(safeFile(preview))===d.digest&&getPreview(confirm)===d.seal,'Preview changed')
+    return [d.run+' 第 '+d.attempt+' 次原票续验，原票不变，不重发 Pi。',d.note,
+      '核对完整差异 '+preview,'补丁 SHA-256 '+d.digest,
+      '实施范围 '+a.files.join(', ')+' 和 '+a.slug+' 新测。',
+      '外发本票契约、差异、测试摘要和片段 '+d.context.join(', '),
+      '确认后断网 Docker 红绿与回归，通过后向 DeepSeek PTC 发一次评审，费用另计。不合并。',
+      '已用 '+d.spent+' / '+d.accountCap+' Token。若同意，亲自发送下一行。未发送即不执行。',
+      '/paes-resume '+d.run+' approve '+d.seal].join('\n')
+  }
+  check(hex.test(args.seal)&&args.seal===d.seal&&getPreview(confirm)===d.seal&&
+    hash(safeFile(preview))===d.digest,'Unconfirmed or changed preview')
+  signal.throwIfAborted()
+  const result=await deliver(a,()=>{throw Error('Unexpected grant')},signal,origin,ops,resume)
+  return statusText(result.run,origin)
+}
+function getPreview(p){
+  const {seal,preview,spent,...bound}=JSON.parse(safeFile(p).toString('utf8'))
+  check(hash(JSON.stringify(bound))===seal,'Approval preview has changed')
+  return seal
+}

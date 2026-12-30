@@ -1,0 +1,67 @@
+name: paes-pi-worker
+services:
+  pi:
+    image: paes/pi-worker:1.12.0-node24
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: never
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 2g
+    cpus: 2.0
+    working_dir: /workspace/snapshot
+    environment:
+      HOME: /home/node
+      PI_CODING_AGENT_DIR: /state
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m,mode=1777
+    volumes:
+      - type: bind
+        source: ./diagnose-pi.mjs
+        target: /workspace/diagnose-pi.mjs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: pi_state
+        target: /state
+      - type: bind
+        source: ../../../p2/SIT-CONTRACT-001/snapshot
+        target: /workspace/snapshot
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../../../p2/SIT-CONTRACT-001/task-contract.json
+        target: /workspace/task-contract.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../../../p2/SIT-CONTRACT-001/red-probe.json
+        target: /workspace/red-probe.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${USERPROFILE}/.agents/skills/tdd
+        target: /skills/tdd
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${USERPROFILE}/.agents/skills/implement-spec
+        target: /skills/implement-spec
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  pi_state:
+    name: paes-pi-worker-state-v1

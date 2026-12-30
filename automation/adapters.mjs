@@ -1,0 +1,196 @@
+import {spawn} from 'node:child_process'
+import {join} from 'node:path'
+import {randomUUID} from 'node:crypto'
+import fs from 'node:fs'
+import {here, runtime, compose, check, clean, read, rootFor, sourceAllowed, inside, hash, save} from './projects.mjs'
+
+const docker='C:/Program Files/Docker/Docker/resources/bin/docker.exe'
+const git='D:/Git/cmd/git.exe'
+const piImage='sha256:b55f020ac5b304c469d95854e3a53fc8374a2abd9ebaba239dc61d470744b9e1'
+const context=['--host','npipe:////./pipe/dockerDesktopLinuxEngine']
+const piState=join(runtime,'state/pi')
+const imageTest='sha256:fd922ccac2d3bf7f9eb8822c0bac0909609ba89ae50a253654a0c5ac4b7a6acd'
+export const testImage=imageTest
+export const testPolicy='6818de1ef10a7cc2c6d4b339f80ccd99907db6c7676dba15334fe75c76935b64'
+export const piFlags=Object.freeze(['--offline','--no-session','--no-approve','--no-tools','--no-context-files','--no-mcp',
+  '--no-extensions','--no-skills','--no-prompt-templates','--no-themes','--mode','json','--print'])
+
+function hostEnv() {
+  const e={}
+  for (const k of ['SystemRoot','windir','ComSpec','PATHEXT','OS','COMPUTERNAME','ProgramFiles',
+    'ProgramFiles(x86)','ProgramW6432','ProgramData','ALLUSERSPROFILE','PUBLIC','NUMBER_OF_PROCESSORS',
+    'PROCESSOR_ARCHITECTURE','USERNAME','USERDOMAIN','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','PSModulePath'])
+    if(process.env[k]) e[k]=process.env[k]
+  e.Path='C:\\Windows\\System32;C:\\Windows;D:\\Git\\cmd;C:\\Program Files\\Docker\\Docker\\resources\\bin'
+  e.GIT_CONFIG_NOSYSTEM='1'
+  e.GIT_CONFIG_GLOBAL='NUL'
+  e.GIT_OPTIONAL_LOCKS='0'
+  e.COMPOSE_DISABLE_ENV_FILE='1'
+  return e
+}
+
+// No shell, model-supplied executable, arbitrary flags, or inherited provider environment.
+export function exec(exe,args,{cwd=here,env={},input='',signal,limit=15000,max=2048000}={}) {
+  return new Promise((resolve,reject)=>{
+    signal?.throwIfAborted()
+    const p=spawn(exe,args,{cwd,env:{...hostEnv(),...env},windowsHide:true,stdio:'pipe'})
+    let out='',err='',fault
+    const stop=reason=>{
+      if(fault)return
+      fault=new Error(reason)
+      if(p.pid && p.exitCode===null) {
+        const killer=spawn('C:/Windows/System32/taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'})
+        killer.on('error',()=>p.kill())
+      }
+    }
+    const timer=setTimeout(()=>stop('Deadline exceeded. Verify the last operation before any new request.'),limit)
+    const cancel=()=>stop('User interrupted')
+    signal?.addEventListener('abort',cancel,{once:true})
+    const take=(s,c)=>{if(s.length+c.length>max){stop('Output limit exceeded');return s}return s+c}
+    p.stdout.setEncoding('utf8').on('data',c=>{out=take(out,c)})
+    p.stderr.setEncoding('utf8').on('data',c=>{err=take(err,c)})
+    p.on('error',()=>{fault=Error('Cannot start approved local command')})
+    p.on('close',code=>{
+      clearTimeout(timer);signal?.removeEventListener('abort',cancel)
+      if(fault)reject(fault)
+      else resolve({out,err,code})
+    })
+    p.stdin.on('error',()=>{})
+    p.stdin.end(input)
+  })
+}
+
+const gitRead=async(root,args,signal)=>{
+  const r=await exec(git,['--no-optional-locks','-c','core.fsmonitor=false','-C',root,...args],{signal})
+  check(r.code===0,'Git read failed')
+  return r.out
+}
+export async function filesOf(project,signal) {
+  if(project==='demo') return ['scale.py','tests/test_scale.py','tests/__init__.py']
+  const root=rootFor(project)
+  const tracked=await gitRead(root,['ls-files','-z','--cached'],signal)
+  const extra=await gitRead(root,['ls-files','-z','--others','--exclude-standard','--','shared','tests'],signal)
+  return [...new Set((tracked+extra).split('\0').filter(f=>sourceAllowed(project,f)))].sort()
+}
+export async function snapshot(project,dir,signal) {
+  const root=rootFor(project), files=await filesOf(project,signal)
+  const base=project==='demo'?'PAES DEMO':(await gitRead(root,['rev-parse','HEAD'],signal)).trim()
+  check(files.length>0 && files.length<=3500,'Invalid snapshot scope')
+  const manifest={}
+  let bytes=0
+  for (const f of files) {
+    const from=inside(root,f), p=inside(dir,f)
+    if(!fs.existsSync(from))continue
+    const st=fs.statSync(from)
+    check(st.isFile() && st.nlink===1 && st.size<16e6 && (bytes+=st.size)<120e6,'Unsafe file or oversized snapshot')
+    const data=fs.readFileSync(from)
+    if(!/\.(?:bmp|png|jpe?g)$/i.test(f)) {
+      const txt=data.toString('utf8')
+      check(!txt.includes('\0')&&!/-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_)[a-zA-Z0-9_-]{16,}/.test(txt),'Potential secret in snapshot')
+    }
+    fs.mkdirSync(join(p,'..'),{recursive:true})
+    fs.writeFileSync(p,data,{flag:'wx'})
+    manifest[f]=hash(data)
+  }
+  return {base,manifest}
+}
+export async function checkDrift(a,baseline,test,signal) {
+  const root=rootFor(a.project)
+  if(a.project==='sit') check((await gitRead(root,['rev-parse','HEAD'],signal)).trim()===baseline.base,'Baseline changed')
+  for(const [f,digest] of Object.entries(baseline.manifest))
+    check(hash(fs.readFileSync(inside(root,f)))===digest,'Source changed: '+f)
+  for(const f of [...a.files,test]) if(!baseline.manifest[f])check(!fs.existsSync(inside(root,f)),'New file already exists')
+}
+
+export async function patchCheck(dir,patch,signal) {
+  const r=await exec(git,['-c','core.autocrlf=false','apply','--check','--whitespace=nowarn','-'],{cwd:dir,input:patch,signal})
+  check(r.code===0,'git apply --check rejected the proposal')
+}
+async function engine(args,opts){return exec(docker,[...context,...args],opts)}
+export async function checkLocal(signal,verificationOnly=false) {
+  check(hash(fs.readFileSync(compose))===testPolicy,'Docker policy requires revalidation')
+  for(const id of verificationOnly?[imageTest]:[imageTest,piImage]){
+    const r=await engine(['image','inspect','--format','{{.Id}} {{.Os}}',id],{signal})
+    check(r.code===0 && r.out.trim()===id+' linux','Missing approved Linux image')
+  }
+  if(verificationOnly)return {imageTest,compose:testPolicy,reusedPi:true}
+  const cfg=JSON.parse(read(join(piState,'settings.json')))
+  check(cfg.retry?.enabled===false && cfg.retry?.maxRetries===0 && cfg.retry?.provider?.maxRetries===0,'Pi retry policy changed')
+  const checkArgs=['run','--rm','--network','none','--user','node','--pull','never','--read-only','--security-opt','no-new-privileges','--cap-drop','ALL',
+    '--pids-limit','96','--cpus','1','--memory','512m','--tmpfs','/tmp:rw,nosuid,nodev,size=64m',
+    '-e','HOME=/home/node','-e','PI_CODING_AGENT_DIR=/state','--mount','type=bind,source='+piState+',target=/state',
+    piImage,'auth','check','--provider','openai-codex','--no-refresh']
+  const auth=await engine(checkArgs,{signal,limit:30000})
+  check(auth.code===0,'Pi subscription needs login; use Pi-Login.cmd')
+  return {piImage,imageTest,compose:hash(fs.readFileSync(compose))}
+}
+
+async function once(args,opts,name) {
+  try{return await engine(args,opts)}
+  finally {
+    // A disconnected CLI can leave a running container. Only stop our random ID.
+    const r=await engine(['ps','-aq','--filter','name=^/'+name+'$'],{limit:12000})
+    check(r.code===0,'Container state unknown')
+    if(r.out.trim()) {
+      check(/^[a-f0-9]{12,64}$/.test(r.out.trim()),'Ambiguous container identity')
+      const stopped=await engine(['stop','--time','1',r.out.trim()],{limit:15000})
+      check(stopped.code===0,'Verify orphaned container manually')
+      throw Error('Interrupted isolated run. Stopped its container; result unknown.')
+    }
+  }
+}
+export function jsonOnly(text) {
+  const body=text.trim().replace(/^\x60{3}(?:json)?\s*/i,'').replace(/\s*\x60{3}$/,'')
+  try{return JSON.parse(body)}catch{throw Error('Invalid JSON response; no automatic retry')}
+}
+export function parsePi({out,code},provider='openai-codex',model='gpt-6.2-sol') {
+  const events=out.trim().split(/\r?\n/).filter(Boolean).map(jsonOnly)
+  const turns=events.filter(e=>e.type==='message_end'&&e.message?.role==='assistant')
+  const message=turns.at(-1)?.message
+  const usage=message?.usage
+  const tokens=usage?.totalTokens ?? (usage?.input+usage?.output+(usage?.cacheRead??0)+(usage?.cacheWrite??0))
+  const meta={provider:message?.provider,model:message?.model,tokens:Number.isFinite(tokens)?tokens:null,stop:message?.stopReason,code}
+  const valid=code===0 && turns.length===1 && meta.provider===provider && meta.model===model &&
+    meta.stop==='stop' && events.some(e=>e.type==='agent_end') && !events.some(e=>['tool_execution_start','auto_retry_start'].includes(e.type))
+  return {meta,valid,text:valid?message.content.filter(c=>c.type==='text').map(c=>c.text).join(''):''}
+}
+export async function implement(prompt,signal) {
+  const name='paes-pi-'+randomUUID()
+  const r=await once(['run','--rm','-i','--name',name,'--pull','never','--init','--user','node','--read-only',
+    '--security-opt','no-new-privileges','--cap-drop','ALL','--pids-limit','128','--cpus','2','--memory','2g',
+    '--tmpfs','/tmp:rw,nosuid,nodev,size=128m','--log-driver','none',
+    '-e','HOME=/home/node','-e','PI_CODING_AGENT_DIR=/state','--mount','type=bind,source='+piState+',target=/state',
+    piImage,...piFlags,'--provider','openai-codex','--model','gpt-6.2-sol','--thinking','low'],
+    {input:prompt,signal,limit:420000,max:12582912},name)
+  return parsePi(r)
+}
+
+export async function verify(dir,args,signal) {
+  check(hash(fs.readFileSync(compose))===testPolicy,'Docker policy requires revalidation')
+  const name='paes-verify-'+randomUUID()
+  return once(['compose','-f',compose,'run','--rm','--no-deps','-T','--name',name,'verify',...args],
+    {env:{PAES_TEST_DIR:dir},signal,limit:135000,max:524288},name)
+}
+
+export function parseReview({out,err,code}) {
+  const events=out.trim().split(/\r?\n/).filter(Boolean).map(jsonOnly)
+  const final=events.at(-1)
+  const usage=err.split(/\r?\n/).filter(l=>l.startsWith('PAES_METER ')).map(l=>jsonOnly(l.slice(11)))
+  const meta={code,session:final?.sessionId,profile:'paes-ptc-once',stop:final?.reason?.kind,
+    model:usage[0]?.model,provider:usage[0]?.provider,
+    tokens:usage.length && usage.every(m=>Number.isSafeInteger(m.usage?.totalTokens)) ?
+      usage.reduce((n,m)=>n+m.usage.totalTokens,0) : null}
+  const valid=code===0 && final?.type==='final' && meta.stop==='completed' &&
+    events.some(e=>e.type==='session'&&e.sessionId===meta.session) &&
+    !events.some(e=>e.type==='error'||e.type==='tool_call') && usage.length===1 && usage[0].session===meta.session
+  return {meta,valid,text:valid?final.text:''}
+}
+
+export async function review(prompt,signal) {
+  const shell=process.env.PAES_PWSH
+  check(shell && /\\pwsh\.exe$/i.test(shell) && fs.existsSync(shell),'Missing dedicated PowerShell runtime')
+  const result=parseReview(await exec(shell,['-NoLogo','-NoProfile','-NonInteractive','-File',join(here,'review.ps1')],
+    {input:prompt,signal,limit:330000,max:5242880}))
+  result.valid &&= result.meta.provider==='deepseek-account' && result.meta.model==='deepseek-flash'
+  return result
+}
