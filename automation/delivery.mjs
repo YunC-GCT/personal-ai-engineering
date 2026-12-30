@@ -204,7 +204,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     const ledger={policy,signal,usage:()=>bill(paths,paths.map(p=>read(inside(p,'events.jsonl')).trim().split('\n').map(JSON.parse)),origin,a.budget,policy.reserve),
       log,record:(name,meta)=>{record(name,meta);usage[name.split('-')[0]]=meta.tokens}}
     const estimate=(input,output)=>({input:Math.ceil(input.length/3),output})
-    const piEstimate=estimate(piInput,3000)
+    const piEstimate=estimate(piInput,policy.pi.estimateOutput)
     if(!resume){
       record('pi-input.txt',piInput)
       admit(ledger,'pi',piEstimate)
@@ -288,7 +288,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     record('candidate.patch',patch)
     await local.patchCheck(code,patch,signal)
     check(usage.pi>0,'Missing Pi usage')
-    admit(ledger,'ptc',estimate(patch+material+contract,2200))
+    admit(ledger,'ptc',estimate(patch+material+contract,policy.ptc.estimateOutput))
     phase='code-approval'
     if(!resume)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
       '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
@@ -331,7 +331,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     const packet=clean(reviewRequest(contract,material,patch,digest,summary))
     check(packet.length<90000,'PTC packet too large')
     record('review-input.txt',packet)
-    const answer=await dispatch(ledger,'ptc',estimate(packet,1200),active=>ops.review(packet,active),{digest,input:hash(packet)})
+    const answer=await dispatch(ledger,'ptc',estimate(packet,policy.ptc.estimateOutput),active=>ops.review(packet,active),{digest,input:hash(packet)})
     check(answer.valid && answer.meta.session!==origin.session,'Review failed or session not independent')
     review=judge(answer.text,digest)
     record('review.json',review)

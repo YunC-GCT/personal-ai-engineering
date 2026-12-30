@@ -280,7 +280,8 @@ test('native tool approval is single-use and outbound material cannot contain se
 })
 
 test('status replays the SIT bill once, with known overspend and missing invoice',async()=>{
-  const a={...demo(),budget:90000}
+  // Replay the historical bill with room to send the same requests, including the oversized PTC response.
+  const a=withLimits({...demo(),budget:90000},{pi:{maxOutput:12000,estimateOutput:12000}})
   const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{
     const reply=await fakePi(p)
     reply.meta={tokens:11584}
@@ -828,4 +829,17 @@ test('approved ticket drives Pi development through the same serial delivery and
   assert.equal(inspect(r.run,origin).state.proof,true)
   assert(local.piFlags.includes('--no-tools'))
   console.log('Development ticket',r.run,r.digest)
+})
+
+test('an unexpectedly large Pi turn below the task cap keeps the receipt but stops the next send',async()=>{
+  let received=0
+  const r=await run(demo(),async()=>true,{...mockOps(),implement:async p=>{
+    const response=await fakePi(p)
+    response.meta={tokens:5100}
+    return response
+  },review:async p=>{received++;return fakeReview(p)}})
+  assert.equal(received,0)
+  assert.equal(r.status,'BLOCKED')
+  assert.match(statusText(r.run,origin),/exceeded estimate[\s\S]*累计 5100 \/ 30000/)
+  await assert.rejects(prepare(r.run,origin))
 })

@@ -21,10 +21,10 @@ export function budgetPolicy(a,origin){
     typeof policy.pools==='object'&&!Array.isArray(policy.pools)&&
     Object.entries(policy.pools).every(([k,n])=>validName(k)&&count(n)),'Invalid budget or quota')
   for(const [role,account] of Object.entries(accounts)){
-    const stage={account,steps:1,ms:role==='pi'?420000:330000,maxInput:30000,maxOutput:8192,
+    const stage={account,steps:1,ms:role==='pi'?420000:330000,maxInput:30000,maxOutput:8192,estimateOutput:role==='pi'?3000:1200,
       fee:role==='pi'||origin.simulation?0:null,...config[role]}
-    keys(stage,['account','steps','ms','maxInput','maxOutput','fee','pool'])
-    check(validName(stage.account)&&[stage.steps,stage.ms,stage.maxInput,stage.maxOutput].every(count)&&
+    keys(stage,['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool'])
+    check(validName(stage.account)&&[stage.steps,stage.ms,stage.maxInput,stage.maxOutput,stage.estimateOutput].every(count)&&stage.estimateOutput>0&&
       (stage.fee===null||count(stage.fee))&&stage.ms<=1800000&&
       (stage.pool===undefined||Object.hasOwn(policy.pools,stage.pool)),'Invalid stage limit')
     policy[role]=stage
@@ -75,6 +75,7 @@ export async function dispatch(ledger,role,estimate,send,metadata={}) {
   const u=usage()
   check(u.total!==null,'Usage unknown. Reconcile before any new dispatch.')
   check(u.total<=u.cap,'Task budget exceeded by '+(u.total-u.cap)+'. No further dispatch.')
+  check(result.meta.tokens<=reservation,'Request exceeded estimate. Reconcile before any new dispatch.')
   check(!deadline.aborted,'Agent time limit. No further dispatch.')
   check(!['length','max_tokens','truncated'].includes(result.meta.stop),'Incomplete evidence: truncated response. Do not retry.')
   active.throwIfAborted()
