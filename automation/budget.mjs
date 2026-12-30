@@ -15,13 +15,15 @@ export function budgetPolicy(a,origin,approved){
   const supplied=fs.existsSync(file)
   if(!supplied&&approved)return approved
   const config=supplied?JSON.parse(read(file)):{}
-  keys(config,['session','until','reserve','pools','funds','pi','ptc'])
+  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc'])
   if(supplied)check(config.session===origin.session&&count(config.until),'Unbound budget snapshot')
-  const policy={reserve:reviewReserve,funds:0,pools:{},...config}
+  const policy={reserve:reviewReserve,funds:0,pools:{},windows:{},...config}
   delete policy.session
   check(count(policy.reserve)&&policy.reserve>0&&count(policy.funds)&&policy.pools&&
     typeof policy.pools==='object'&&!Array.isArray(policy.pools)&&
     Object.entries(policy.pools).every(([k,n])=>validName(k)&&count(n)),'Invalid budget or quota')
+  keys(policy.windows,Object.keys(policy.pools))
+  check(Object.values(policy.windows).every(validName),'Invalid quota window')
   for(const [role,account] of Object.entries(accounts)){
     const stage={account,steps:1,ms:role==='pi'?420000:330000,maxInput:30000,maxOutput:8192,estimateOutput:role==='pi'?3000:1200,
       fee:role==='pi'||origin.simulation?0:null,...config[role]}
@@ -60,13 +62,25 @@ export function admit({usage,policy},role,estimate) {
   }
   for(const [pool,needed] of needs){
     const members=Object.keys(accounts).filter(k=>(policy[k].pool??accounts[k])===pool)
-    const spent=members.reduce((s,k)=>s+u[k],0)
+    const window=policy.windows?.[pool]
+    const relevant=u.requests.filter(r=>members.includes(r.role))
+    const spent=relevant.filter(r=>!window||!r.window||r.window===window).reduce((s,r)=>s+r.tokens,0)
+    const past=new Set(relevant.map(r=>r.window).filter(w=>window&&w&&w!==window))
     const remaining=Math.min((policy.pools[pool]??Infinity)-spent,
-      ...u.periods.filter(p=>p.account===pool||members.some(k=>p.account===accounts[k])).map(p=>p.remaining))
+      ...u.periods.filter(p=>!past.has(p.window)&&(p.account===pool||members.some(k=>p.account===accounts[k])))
+        .map(p=>p.remaining))
     check(remaining>=needed,'Shared period limit. Wait for quota.')
   }
   check(funds<=policy.funds,'API funds limit. Seek approval.')
   return reservation
+}
+
+export function settlementIssue(u,policy){
+  if(u.total===null)return 'Usage unknown. Reconcile before any new dispatch.'
+  if(u.total>u.cap)return 'Task budget exceeded by '+(u.total-u.cap)+'. No further dispatch.'
+  if(!policy||u.unpriced)return 'API fee unknown. Reconcile charges before proceeding.'
+  if(Object.keys(u.fees).some(k=>k!=='CNY')||(u.fees.CNY??0)>policy.funds)
+    return 'API funds limit. Reconcile before proceeding.'
 }
 
 export async function dispatch(ledger,role,estimate,send,metadata={}) {
@@ -76,21 +90,19 @@ export async function dispatch(ledger,role,estimate,send,metadata={}) {
   const deadline=AbortSignal.timeout(ms)
   const active=signal?AbortSignal.any([signal,deadline]):deadline
   active.throwIfAborted()
-  log(role+'-dispatched',{...metadata,reservation,fee,estimate,ms})
+  const window=policy.windows?.[policy[role].pool]
+  log(role+'-dispatched',{...metadata,reservation,fee,estimate,ms,window})
   let result
   try{result=await send(active)}
   catch(error){
     if(deadline.aborted)throw Error('Agent time limit. Result unknown. Reconcile before dispatch.')
-    if(['Development command time limit exceeded','Development Shell output limit exceeded',
+    if(['Development workspace time limit exceeded','Development command time limit exceeded','Development Shell output limit exceeded',
       'Verify development container cleanup','Ambiguous development container identity'].includes(error?.message))throw error
     throw Error('Result unknown. Reconcile before dispatch.',{cause:error})
   }
   record(role+'-usage.json',result.meta)
-  const u=usage()
-  check(u.total!==null,'Usage unknown. Reconcile before any new dispatch.')
-  check(u.total<=u.cap,'Task budget exceeded by '+(u.total-u.cap)+'. No further dispatch.')
-  check(!u.unpriced,'API fee unknown. Reconcile charges before proceeding.')
-  check(Object.keys(u.fees).every(k=>k==='CNY')&&(u.fees.CNY??0)<=policy.funds,'API funds limit. Reconcile before proceeding.')
+  const issue=settlementIssue(usage(),policy)
+  check(!issue,issue)
   check(result.meta.tokens<=reservation,'Request exceeded estimate. Reconcile before any new dispatch.')
   check(!deadline.aborted,'Agent time limit. No further dispatch.')
   check(!['length','max_tokens','truncated'].includes(result.meta.stop),'Incomplete evidence: truncated response. Do not retry.')

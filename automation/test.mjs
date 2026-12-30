@@ -945,3 +945,91 @@ test('provider-reported review quota is respected even without a named shared po
   assert.equal(r.phase,'review-budget')
   assert.match(r.detail,/period limit/)
 })
+
+test('an impossible review request stops the ticket before it can spend on Pi',async()=>{
+  for(const ptc of [{maxOutput:1000},{maxInput:1}]){
+    let sends=0
+    const r=await run(withLimits(demo(),{ptc}),async()=>true,{...mockOps(),implement:async p=>{sends++;return fakePi(p)}})
+    assert.equal(sends,0)
+    assert.equal(r.ticket,undefined)
+    assert.match(r.detail,/review (input|output) limit/)
+  }
+})
+
+test('only a confirmed new quota window can release an old zero balance, preserving all ticket charges',async()=>{
+  const limits={pi:{pool:'shared'},ptc:{pool:'shared'},pools:{shared:14000},windows:{shared:'w1'}}
+  const a=withLimits(demo(),limits)
+  let pi=0,ptc=0
+  const ops={...mockOps(),implement:async p=>{
+    pi++
+    const reply=await fakePi(p)
+    reply.meta.period={account:'openai-codex',window:'w1',remaining:0}
+    return reply
+  },review:async p=>{ptc++;return fakeReview(p)}}
+  const r=await run(a,async()=>true,ops)
+  assert.equal(r.phase,'review-budget')
+  const ref=r.run,signal=new AbortController().signal
+  await assert.rejects(prepare(ref,origin,signal),/period limit/)
+  const file=join(runtime,'workspace/limits/demo-'+a.slug+'.json')
+  const renewed=JSON.parse(read(file))
+  renewed.windows.shared='w2'
+  fs.writeFileSync(file,JSON.stringify(renewed))
+  const preview=await resumeCommand({ref},origin,signal,ops)
+  assert.match(preview,/"shared":"w2"/)
+  assert.equal(ptc,0)
+  const result=await resumeCommand({ref,seal:preview.split(' ').at(-1)},origin,signal,ops)
+  assert.match(result,/WAIT_FINAL_APPROVAL/)
+  assert.match(result,/累计 357 \/ 30000/)
+  assert.deepEqual([pi,ptc],[1,1])
+})
+
+test('old handoff records are rechecked for missing and excessive actual charges on status',async()=>{
+  const r=await run(withLimits(demo(),{ptc:{fee:100},funds:100}),async()=>true,{...mockOps(),review:async p=>{
+    const reply=await fakeReview(p)
+    reply.meta.apiFee={currency:'CNY',micros:90}
+    return reply
+  }})
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL')
+  // Build self-consistent offline archives like those produced before settlement checks.
+  const hashes=join(r.dir,'hashes.json'),receipt=join(r.dir,'ptc-usage.json')
+  const meta=JSON.parse(read(receipt)),map=JSON.parse(read(hashes))
+  for(const [fee,reason] of [[undefined,/fee unknown/],[{currency:'CNY',micros:101},/funds limit/]]){
+    fs.writeFileSync(receipt,JSON.stringify({...meta,apiFee:fee}))
+    map['ptc-usage.json']=hash(read(receipt))
+    fs.writeFileSync(hashes,JSON.stringify(map))
+    const s=inspect(r.run,origin).state
+    assert.equal(s.proof,true)
+    assert.equal(s.status,'BLOCKED')
+    assert.match(s.detail,reason)
+  }
+})
+
+test('lost Docker creation receipt cannot start a worker and cleanup finds the stopped instance by name',inDocker,async()=>{
+  let id,driverCalled=false
+  const docker=async(args,options)=>{
+    const result=await local.engine(args,options)
+    if(args[0]==='create'||args[0]==='run'){
+      assert.equal(result.code,0)
+      id=result.out.trim()
+      const state=await local.engine(['inspect','--format','{{.State.Status}}',id])
+      assert.equal(state.out.trim(),'created')
+      throw Error('Docker reply lost')
+    }
+    return result
+  }
+  await assert.rejects(developDemo(async()=>{driverCalled=true},{docker}),/Docker reply lost/)
+  assert.equal(driverCalled,false)
+  assert.match(id,/^[a-f0-9]{64}$/)
+  const left=await local.engine(['ps','-aq','--filter','id='+id])
+  assert.equal(left.code,0)
+  assert.equal(left.out.trim(),'')
+})
+
+test('whole development lifetime is visible through the dispatch boundary',inDocker,async()=>{
+  const r=await run(demo(),async()=>true,{...mockOps(),implement:()=>developDemo(async()=>{
+    throw Error('Unreachable: workspace should have expired')
+  },{lifetimeMs:1})})
+  assert.equal(r.status,'BLOCKED')
+  assert.match(statusText(r.run,origin),/Development workspace time limit/)
+  assert.equal(inspect(r.run,origin).state.ptcSent,false)
+})

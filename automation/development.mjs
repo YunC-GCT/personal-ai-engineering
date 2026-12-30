@@ -100,8 +100,8 @@ async function piTools(run,scope,signal){
   }
 }
 
-async function inspectBoundary(id,signal){
-  const r=await engine(['inspect','--type','container',id],{signal})
+async function inspectBoundary(id,signal,docker){
+  const r=await docker(['inspect','--type','container',id],{signal})
   check(r.code===0,'Development inspection failed')
   const [{HostConfig:h,Config:c,Mounts,State}]=jsonOnly(r.out)
   const environment={id,image:c.Image,network:h.NetworkMode,user:c.User,readOnly:h.ReadonlyRootfs,
@@ -114,27 +114,31 @@ async function inspectBoundary(id,signal){
   return environment
 }
 
-export async function develop({request,code,manifest,signal},driver){
+export async function develop({request,code,manifest,signal,docker=engine,lifetimeMs=110000},driver){
   signal?.throwIfAborted()
   const scope=inputs(request,code,manifest)
   const stop=new AbortController()
-  const lifetime=AbortSignal.timeout(110000)
+  const lifetime=AbortSignal.timeout(Math.min(lifetimeMs,110000))
   signal=AbortSignal.any([signal,lifetime,stop.signal].filter(Boolean))
   const name='paes-dev-'+randomUUID()
   let id
   try{
-    const start=await engine(['run','-d','--name',name,'--rm','--pull','never','--network','none','--read-only',
+    // Never start an unidentifiable container after a lost creation response.
+    const created=await docker(['create','--name',name,'--rm','--pull','never','--network','none','--read-only',
       '--user',worker,'--cap-drop','ALL','--security-opt','no-new-privileges','--log-driver','none',
       '--pids-limit','48','--cpus','1','--memory','384m','--memory-swap','384m',
       '--tmpfs','/work:rw,noexec,nosuid,nodev,size=16m,uid=65533,gid=65533,mode=0755',
       '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777','--workdir','/work',
       '-e','PYTHONDONTWRITEBYTECODE=1','-e','HOME=/tmp','--entrypoint','/bin/sleep',image,'120'],{limit:15000})
-    id=start.out.trim()
-    check(start.code===0&&/^[a-f0-9]{64}$/.test(id),'Development container unavailable')
+    check(created.code===0&&/^[a-f0-9]{64}$/.test(created.out.trim()),'Development container unavailable')
+    id=created.out.trim()
+    signal.throwIfAborted()
+    const started=await docker(['start',id],{signal})
+    check(started.code===0,'Development container failed to start')
     const run=async(args,input='',user=worker,max=2500000,ms=15000)=>{
       const deadline=AbortSignal.timeout(ms)
       try{
-        return await engine(['exec','-i','--user',user,id,...args],
+        return await docker(['exec','-i','--user',user,id,...args],
           {input,max,signal:AbortSignal.any([signal,deadline]),limit:ms+2000})
       }catch(err){
         const problem=deadline.aborted?Error('Development command time limit exceeded'):err
@@ -142,7 +146,7 @@ export async function develop({request,code,manifest,signal},driver){
         throw problem
       }
     }
-    const environment=await inspectBoundary(id,signal)
+    const environment=await inspectBoundary(id,signal,docker)
     const entries=[...scope.files].map(([f,text])=>[f,text,scope.writable.includes(f)])
     const setup=await run([...python,seed],JSON.stringify(entries),owner)
     check(setup.code===0,'Development setup failed')
@@ -173,22 +177,25 @@ export async function develop({request,code,manifest,signal},driver){
     const {patch,out}=applyEdits(code,request.files,scope.test,edits)
     for(const [path,text] of out)check(text===exported[path],'Export would change candidate contents')
     return {edits,digest:hash(patch),receipt,environment,tools:called}
+  }catch(err){
+    if(lifetime.aborted)throw Error('Development workspace time limit exceeded',{cause:err})
+    throw err
   }finally{
     stop.abort()
-    await cleanup(name,id)
+    await cleanup(name,id,docker)
   }
 }
 
 // Even on a lost startup reply, look up only the random name owned by this invocation.
-async function cleanup(name,id){
+async function cleanup(name,id,docker){
   const lookup=async()=>{
-    const r=await engine(['ps','-aq','--no-trunc','--filter','name=^/'+name+'$'])
+    const r=await docker(['ps','-aq','--no-trunc','--filter','name=^/'+name+'$'])
     check(r.code===0,'Verify development container cleanup')
     return r.out.trim()
   }
   const existing=await lookup()
   if(!existing)return
   check(/^[a-f0-9]{64}$/.test(existing)&&(!id||existing===id),'Ambiguous development container identity')
-  await engine(['rm','-f',existing])
+  await docker(['rm','-f',existing])
   check(!await lookup(),'Verify development container cleanup')
 }

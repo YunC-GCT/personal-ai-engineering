@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import {join} from 'node:path'
 import {app,runtime,inside,check,read,hash,clean,snapshotDigest,compose,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
 import {deliver,ticketLocation,scanTests} from './delivery.mjs'
-import {budgetPolicy,admit} from './budget.mjs'
+import {budgetPolicy,admit,settlementIssue} from './budget.mjs'
 import * as local from './adapters.mjs'
 
 const idPattern=/^\d{14}-[a-f0-9]{8}$/
@@ -86,7 +86,8 @@ export function inspect(ref,origin) {
       entry.total===cap+entry.previouslySpent&&entry.total<=100000,'Invalid budget evidence')
     cap=entry.total
   }
-  const usage=bill(path,records,origin,cap,c.policy?.reserve)
+  const policy=has(current,'contract.json')?get(current,'contract.json').policy:c.policy
+  const usage=bill(path,records,origin,cap,policy?.reserve)
   const unknown=usage.total===null
   const invalid=path.map(proofIssue).find(Boolean)
   const proof=!!result&&!invalid
@@ -95,9 +96,9 @@ export function inspect(ref,origin) {
   const status=(!result||!proof||unknown)?'UNCONFIRMED':result.status
   const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,detail:invalid?'Missing or changed evidence: '+invalid:result?.detail,usage,
     proof,dir:current,ticket,digest:result?.digest,merged:false,ptcSent:all.some(e=>e.step==='ptc-dispatched')}
-  if(status==='WAIT_FINAL_APPROVAL'&&usage.remaining<0){
-    state.status='BLOCKED'
-    state.detail='Task budget exceeded after settlement. Reconcile before delivery.'
+  if(status==='WAIT_FINAL_APPROVAL'){
+    const issue=settlementIssue(usage,policy)
+    if(issue){state.status='BLOCKED';state.detail=issue}
   }
   return {state,c,result,path,all}
 }

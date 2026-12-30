@@ -208,6 +208,10 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     if(!resume){
       record('pi-input.txt',piInput)
       admit(ledger,'pi',piEstimate)
+      const minimum=estimate(reviewRequest(contract,material,'','0'.repeat(64),{}),policy.ptc.estimateOutput)
+      check(minimum.input<=policy.ptc.maxInput,'Required review input limit. Reduce context.')
+      check(minimum.output<=policy.ptc.maxOutput,'Required review output limit. Verify the plan.')
+      check(minimum.input+minimum.output<=policy.reserve,'Insufficient review reserve. Revise the plan.')
       phase='contract'
       const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)))+toolScope+
         '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract

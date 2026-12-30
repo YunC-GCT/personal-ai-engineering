@@ -26,7 +26,7 @@ export function bill(path,records,origin,cap,reserve=reviewReserve){
   const periods=new Map(),seen=new Map(),charges=new Map()
   let prior=0
   for(const [i,events] of records.entries()){
-    const dir=path[i], receipts=new Map(),holds=new Map(),metered=new Set()
+    const dir=path[i], receipts=new Map(),holds=new Map(),windows=new Map(),metered=new Set()
     for(const event of events){
       if(event.step==='start'&&count(event.origin?.tokens))prior=Math.max(prior,event.origin.tokens)
       const role=/^(pi|ptc|codex)-dispatched$/.exec(event.step)?.[1]
@@ -39,6 +39,7 @@ export function bill(path,records,origin,cap,reserve=reviewReserve){
       const identity=JSON.stringify(event)
       if(receipts.has(name)&&receipts.get(name)!==identity)u.missing.push(name+' conflict')
       receipts.set(name,identity)
+      if(label(event.window))windows.set(name,event.window)
       if(event.fee>0)metered.add(name)
       if(count(event.reservation))holds.set(name,event.reservation)
       if(role==='ptc')u.reserve=0
@@ -67,7 +68,7 @@ export function bill(path,records,origin,cap,reserve=reviewReserve){
           seen.set(key,tokens)
         }
         added++
-        u.requests.push({role,tokens:count(tokens)?tokens:null})
+        u.requests.push({role,window:windows.get(name),tokens:count(tokens)?tokens:null})
         if(count(tokens))u[role]+=tokens
       }
       if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens){
