@@ -531,7 +531,7 @@ test('new dependency in approved code stops before candidate tests or outbound r
 test('identical PTC meter events keep one valid verdict, later quota observations reconcile or flag disagreement',async()=>{
   const sessionId='one-session'
   const row='PAES_METER '+JSON.stringify({session:sessionId,provider:'fixture',usage:{totalTokens:87}})
-  const r=await run(demo(),async()=>true,{...mockOps(),review:async packet=>{
+  const r=await run(withLimits(demo(),{ptc:{fee:5000},funds:5000}),async()=>true,{...mockOps(),review:async packet=>{
     const {text}=await fakeReview(packet)
     const out=[{type:'session',sessionId},{type:'final',sessionId,reason:{kind:'completed'},text}].map(e=>JSON.stringify(e)).join('\n')
     const response=local.parseReview({out,err:row+'\n'+row,code:0})
@@ -639,16 +639,14 @@ test('dispatch limits survive status replay and stop at the first boundary befor
 test('unknown charges or exhausted shared balance after Pi prevent PTC even on a fresh resume',async()=>{
   for(const [limits,reason] of [
     [{pi:{fee:10},funds:100},/fee unknown/],
-    [{pi:{pool:'one'},ptc:{pool:'one'},pools:{one:30000}},/period limit/],
-    [{ptc:{account:'other'}},/account not approved/],
-    [{ptc:{fee:null}},/fee unknown/]
+    [{pi:{pool:'one'},ptc:{pool:'one'},pools:{one:30000}},/period limit/]
   ]){
     const a=withLimits(demo(),limits)
     let pi=0,ptc=0
     const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{
       pi++
       const reply=await fakePi(p)
-      reply.meta.period={account:'one',window:'day',remaining:20}
+      reply.meta.period={account:'openai-codex',window:'day',remaining:20}
       return reply
     },review:async p=>{ptc++;return fakeReview(p)}})
     assert.equal(pi,1)
@@ -721,6 +719,8 @@ test('Pi development has no host fallback, credentials, network, repository, soc
   const dir=fs.mkdtempSync(join(runtime,'temp','host-marker-'))
   const marker=join(dir,'scale.py')
   fs.writeFileSync(marker,'HOST_ONLY_76402')
+  const cwd=process.cwd()
+  process.chdir(dir)
   const prior=process.env.PAES_SENTINEL
   process.env.PAES_SENTINEL='NEVER_SEND_TEST_VALUE'
   try{
@@ -764,6 +764,7 @@ test('Pi development has no host fallback, credentials, network, repository, soc
     assert.equal(result.environment.privileged,false)
     console.log('Pi development isolation',result.environment)
   }finally{
+    process.chdir(cwd)
     if(prior===undefined)delete process.env.PAES_SENTINEL
     else process.env.PAES_SENTINEL=prior
   }
@@ -842,4 +843,105 @@ test('an unexpectedly large Pi turn below the task cap keeps the receipt but sto
   assert.equal(r.status,'BLOCKED')
   assert.match(statusText(r.run,origin),/exceeded estimate[\s\S]*累计 5100 \/ 30000/)
   await assert.rejects(prepare(r.run,origin))
+})
+
+test('Pi Shell refuses oversized output before the SDK can spill it to the host',inDocker,async()=>{
+  await assert.rejects(developDemo(async(call,test)=>{
+    await changeScale(call,test)
+    await call('bash',{command:'seq 2100'})
+  }),/Shell output limit/)
+})
+
+test('development timeout stays visible in ticket status and cleanup is confirmed',inDocker,async()=>{
+  let id
+  const r=await run(demo(),async()=>true,{...mockOps(),development:async call=>{
+    id=toolText(await call('bash',{command:'hostname'})).trim()
+    await call('bash',{command:'sleep 5',timeout:1})
+  }})
+  assert.equal(r.status,'BLOCKED')
+  assert.match(statusText(r.run,origin),/Development command time limit/)
+  assert.match(id,/^[0-9a-f]{12}$/)
+  const left=await local.engine(['ps','-aq','--filter','id='+id])
+  assert.equal(left.code,0)
+  assert.equal(left.out.trim(),'')
+})
+
+test('preflight preserves review funds and its shared pool before sending Pi',async()=>{
+  for(const [limits,reason] of [
+    [{pi:{fee:10},ptc:{fee:20},funds:29},/funds limit/],
+    [{pi:{pool:'one'},ptc:{pool:'one'},pools:{one:8000}},/period limit/],
+    [{ptc:{pool:'other'},pools:{other:5999}},/period limit/],
+    [{ptc:{fee:null}},/fee unknown/],
+    [{ptc:{account:'other'}},/account not approved/]
+  ]){
+    let sent=0
+    const a=withLimits(demo(),limits)
+    const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{sent++;return fakePi(p)}})
+    assert.equal(sent,0)
+    assert.equal(r.ticket,undefined)
+    assert.match(statusText(r.run,origin),reason)
+  }
+})
+
+test('PTC approval is held when metered charges are unknown or exceed available funds',async()=>{
+  for(const [fee,reason] of [[null,/fee unknown/],[101,/funds limit/],[100,/Tests and PTC passed/]]){
+    const a=withLimits(demo(),{ptc:{fee:100},funds:100})
+    const r=await run(a,async()=>true,{...mockOps(),review:async p=>{
+      const reply=await fakeReview(p)
+      if(fee!==null)reply.meta.apiFee={currency:'CNY',micros:fee}
+      return reply
+    }})
+    assert.equal(r.status,fee===100?'WAIT_FINAL_APPROVAL':'BLOCKED')
+    assert.match(statusText(r.run,origin),reason)
+    assert.equal(inspect(r.run,origin).state.usage.ptc,234)
+    assert.equal(r.merged,false)
+  }
+})
+
+test('a renewed quota after restart is explicit in the resume seal, no silent price changes',async()=>{
+  const a=withLimits(demo(),{ptc:{fee:5},funds:10})
+  let approval=0
+  const r=await run(a,async()=>++approval===1,mockOps())
+  assert.equal(r.phase,'code-approval')
+  const ref=r.run,signal=new AbortController().signal
+  const query=async()=>resumeCommand({ref},origin,signal)
+  const first=await query()
+  assert.match(first,/预算.*"funds":10.*"fee":5/)
+  const file=join(runtime,'workspace/limits/demo-'+a.slug+'.json')
+  const update=changes=>fs.writeFileSync(file,JSON.stringify({...JSON.parse(read(file)),...changes}))
+  update({until:1})
+  await assert.rejects(query(),/Expired quota/)
+  update({until:Date.now()+60000,ptc:{fee:8}})
+  const amended=await query()
+  assert.notEqual(first,amended)
+  assert.match(amended,/"fee":8/)
+  await assert.rejects(resumeCommand({ref,seal:first.split(' ').at(-1)},origin,signal,mockOps()),/changed preview/)
+  assert(!fs.existsSync(join(r.dir,'resume-1')))
+  const script="import {resumeCommand} from './recovery.mjs';console.log(await resumeCommand({ref:'"+ref+"'},"+JSON.stringify(origin)+",new AbortController().signal))"
+  const restarted=await local.exec(process.execPath,['--input-type=module','-e',script])
+  assert.equal(restarted.code,0)
+  assert.equal(restarted.out.trim(),amended)
+})
+
+test('final DSH reply exhausting the budget withdraws handoff while retaining prior evidence',async()=>{
+  const r=await run(demo(),async()=>true,mockOps())
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL')
+  const late={...origin,tokens:30000}
+  const state=inspect(r.run,late).state
+  assert.equal(state.status,'BLOCKED')
+  assert.equal(state.proof,true)
+  assert.match(statusText(r.run,late),/budget[\s\S]*超出 357/)
+  await assert.rejects(prepare(r.run,late),/budget/)
+})
+
+test('provider-reported review quota is respected even without a named shared pool',async()=>{
+  let received=0
+  const r=await run(demo(),async()=>true,{...mockOps(),implement:async p=>{
+    const response=await fakePi(p)
+    response.meta.period={account:'deepseek-account',window:'day',remaining:0}
+    return response
+  },review:async p=>{received++;return fakeReview(p)}})
+  assert.equal(received,0)
+  assert.equal(r.phase,'review-budget')
+  assert.match(r.detail,/period limit/)
 })

@@ -6,7 +6,7 @@ import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.mjs'
 export {scanTests}
 import {develop} from './development.mjs'
-import {bill} from './usage.mjs'
+import {bill,events} from './usage.mjs'
 import {admit,dispatch,budgetPolicy} from './budget.mjs'
 import * as local from './adapters.mjs'
 
@@ -201,7 +201,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     record('contract.json',{...a,development,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
     const piInput=resume?'':development?clean(contract+'\n'+material):clean(piRequest(contract,material,test))
     const paths=[...(resume?.history??[]),dir]
-    const ledger={policy,signal,usage:()=>bill(paths,paths.map(p=>read(inside(p,'events.jsonl')).trim().split('\n').map(JSON.parse)),origin,a.budget,policy.reserve),
+    const ledger={policy,signal,usage:()=>bill(paths,paths.map(events),origin,a.budget,policy.reserve),
       log,record:(name,meta)=>{record(name,meta);usage[name.split('-')[0]]=meta.tokens}}
     const estimate=(input,output)=>({input:Math.ceil(input.length/3),output})
     const piEstimate=estimate(piInput,policy.pi.estimateOutput)
@@ -288,6 +288,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     record('candidate.patch',patch)
     await local.patchCheck(code,patch,signal)
     check(usage.pi>0,'Missing Pi usage')
+    phase='review-budget'
     admit(ledger,'ptc',estimate(patch+material+contract,policy.ptc.estimateOutput))
     phase='code-approval'
     if(!resume)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+

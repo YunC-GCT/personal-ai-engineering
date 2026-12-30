@@ -71,7 +71,11 @@ async function piTools(run,scope,signal){
     exec:async(command,_,{onData,timeout=10})=>{
       check(Number.isSafeInteger(timeout)&&timeout>0&&typeof command==='string'&&command.length<=8000,'Invalid Shell parameters')
       const r=await run(['/bin/bash','--noprofile','--norc','-c','--',command],'',worker,12000,Math.min(timeout,10)*1000)
-      onData(Buffer.from(r.out+r.err))
+      // Pi persists oversized output in the host temp directory before returning it.
+      const output=r.out+r.err
+      check(Buffer.byteLength(output)<pi.DEFAULT_MAX_BYTES&&output.split('\n').length<pi.DEFAULT_MAX_LINES,
+        'Development Shell output limit exceeded')
+      onData(Buffer.from(clean(output)))
       return {exitCode:r.code}
     }
   }
@@ -79,7 +83,7 @@ async function piTools(run,scope,signal){
     name,pi.createTool(name,cwd,{[name]:{operations,exposeSessionEnvironment:false}})]))
   // Pi 1.12 grep operations still spawn local rg. Replace the entire execution endpoint.
   tools.set('grep',{...pi.createGrepTool(cwd),execute:async(_id,{pattern,path='.'})=>{
-    const r=await run(['grep','-rnF','--',pattern,path])
+    const r=await run(['grep','-rnF','--',pattern,path],'',worker,12000)
     check(r.code===0||r.code===1,'Container search failed')
     return {content:[{type:'text',text:r.out||'No matches'}]}
   }})
@@ -117,26 +121,27 @@ export async function develop({request,code,manifest,signal},driver){
   const lifetime=AbortSignal.timeout(110000)
   signal=AbortSignal.any([signal,lifetime,stop.signal].filter(Boolean))
   const name='paes-dev-'+randomUUID()
-  const start=await engine(['run','-d','--name',name,'--rm','--pull','never','--network','none','--read-only',
-    '--user',worker,'--cap-drop','ALL','--security-opt','no-new-privileges','--log-driver','none',
-    '--pids-limit','48','--cpus','1','--memory','384m','--memory-swap','384m',
-    '--tmpfs','/work:rw,noexec,nosuid,nodev,size=16m,uid=65533,gid=65533,mode=0755',
-    '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777','--workdir','/work',
-    '-e','PYTHONDONTWRITEBYTECODE=1','-e','HOME=/tmp','--entrypoint','/bin/sleep',image,'120'],{limit:15000})
-  const id=start.out.trim()
-  check(start.code===0&&/^[a-f0-9]{64}$/.test(id),'Development container unavailable')
-  const run=async(args,input='',user=worker,max=2500000,ms=15000)=>{
-    const deadline=AbortSignal.timeout(ms)
-    try{
-      return await engine(['exec','-i','--user',user,id,...args],
-        {input,max,signal:AbortSignal.any([signal,deadline]),limit:ms+2000})
-    }catch(err){
-      const problem=deadline.aborted?Error('Development command time limit exceeded'):err
-      stop.abort(problem)
-      throw problem
-    }
-  }
+  let id
   try{
+    const start=await engine(['run','-d','--name',name,'--rm','--pull','never','--network','none','--read-only',
+      '--user',worker,'--cap-drop','ALL','--security-opt','no-new-privileges','--log-driver','none',
+      '--pids-limit','48','--cpus','1','--memory','384m','--memory-swap','384m',
+      '--tmpfs','/work:rw,noexec,nosuid,nodev,size=16m,uid=65533,gid=65533,mode=0755',
+      '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777','--workdir','/work',
+      '-e','PYTHONDONTWRITEBYTECODE=1','-e','HOME=/tmp','--entrypoint','/bin/sleep',image,'120'],{limit:15000})
+    id=start.out.trim()
+    check(start.code===0&&/^[a-f0-9]{64}$/.test(id),'Development container unavailable')
+    const run=async(args,input='',user=worker,max=2500000,ms=15000)=>{
+      const deadline=AbortSignal.timeout(ms)
+      try{
+        return await engine(['exec','-i','--user',user,id,...args],
+          {input,max,signal:AbortSignal.any([signal,deadline]),limit:ms+2000})
+      }catch(err){
+        const problem=deadline.aborted?Error('Development command time limit exceeded'):err
+        stop.abort(problem)
+        throw problem
+      }
+    }
     const environment=await inspectBoundary(id,signal)
     const entries=[...scope.files].map(([f,text])=>[f,text,scope.writable.includes(f)])
     const setup=await run([...python,seed],JSON.stringify(entries),owner)
@@ -170,7 +175,20 @@ export async function develop({request,code,manifest,signal},driver){
     return {edits,digest:hash(patch),receipt,environment,tools:called}
   }finally{
     stop.abort()
-    const removed=await engine(['rm','-f',id])
-    check(removed.code===0,'Verify development container cleanup')
+    await cleanup(name,id)
   }
+}
+
+// Even on a lost startup reply, look up only the random name owned by this invocation.
+async function cleanup(name,id){
+  const lookup=async()=>{
+    const r=await engine(['ps','-aq','--no-trunc','--filter','name=^/'+name+'$'])
+    check(r.code===0,'Verify development container cleanup')
+    return r.out.trim()
+  }
+  const existing=await lookup()
+  if(!existing)return
+  check(/^[a-f0-9]{64}$/.test(existing)&&(!id||existing===id),'Ambiguous development container identity')
+  await engine(['rm','-f',existing])
+  check(!await lookup(),'Verify development container cleanup')
 }

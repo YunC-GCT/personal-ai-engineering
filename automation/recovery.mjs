@@ -3,16 +3,16 @@ import fs from 'node:fs'
 import {join} from 'node:path'
 import {app,runtime,inside,check,read,hash,clean,snapshotDigest,compose,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
 import {deliver,ticketLocation,scanTests} from './delivery.mjs'
+import {budgetPolicy,admit} from './budget.mjs'
 import * as local from './adapters.mjs'
 
 const idPattern=/^\d{14}-[a-f0-9]{8}$/
 const json=p=>JSON.parse(read(p))
 const get=(dir,name)=>json(inside(dir,name))
 const has=(dir,name)=>fs.existsSync(inside(dir,name))
-const events=dir=>read(inside(dir,'events.jsonl')).trim().split('\n').filter(Boolean).map(JSON.parse)
 const hex=/^[0-9a-f]{64}$/
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
-import {count,bill,usageRows} from './usage.mjs'
+import {count,bill,usageRows,events} from './usage.mjs'
 function safeFile(path) {
   const f=fs.lstatSync(path)
   check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&f.size<4e6,'Unexpected evidence file')
@@ -95,6 +95,10 @@ export function inspect(ref,origin) {
   const status=(!result||!proof||unknown)?'UNCONFIRMED':result.status
   const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,detail:invalid?'Missing or changed evidence: '+invalid:result?.detail,usage,
     proof,dir:current,ticket,digest:result?.digest,merged:false,ptcSent:all.some(e=>e.step==='ptc-dispatched')}
+  if(status==='WAIT_FINAL_APPROVAL'&&usage.remaining<0){
+    state.status='BLOCKED'
+    state.detail='Task budget exceeded after settlement. Reconcile before delivery.'
+  }
   return {state,c,result,path,all}
 }
 export function statusText(ref,origin,active=false){
@@ -129,7 +133,7 @@ export async function prepare(ref,origin,signal){
   const {state:s,c,result,path,all}=inspect(ref,origin)
   check(s.usage.remaining===null||s.usage.remaining>0,'Task budget exhausted. New authorization required.')
   check(s.status==='BLOCKED'&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
-    ['red','green','regression','probe','code-approval','ptc'].includes(s.phase),'No confirmed pre-review checkpoint')
+    ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(s.phase),'No confirmed pre-review checkpoint')
   check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
   check(s.attempt<9&&all.filter(e=>e.step==='pi-dispatched').length===1&&s.usage.pi>0,'Invalid proposal count')
   check(c.run===s.run&&c.origin.session===origin.session&&result.run===s.run&&
@@ -168,16 +172,18 @@ export async function prepare(ref,origin,signal){
   const src=rootFor(a.project)
   const {edits,patch}=planEdits(src,a,test,read(inside(s.dir,'candidate.patch')),r.edits)
   const digest=hash(patch)
-  if(digest===s.digest)check(s.phase==='code-approval'||s.phase==='ptc','Failed patch requires a revised candidate')
+  if(digest===s.digest)check(['code-approval','ptc','review-budget'].includes(s.phase),'Failed patch requires a revised candidate')
   const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
   const estimatedReserve=Math.ceil((patch.length+context.length+c.goal.length)/3)+2400
   check(s.usage.total+estimatedReserve<=accountCap,'Not enough remaining budget for review')
-  const binding={spent:s.usage.total,session:origin.session,run:s.run,attempt,parent:s.digest,ticketHash,base:c.base,
+  const policy=budgetPolicy(a,origin,c.policy)
+  admit({policy,usage:()=>s.usage},'ptc',{input:Math.ceil((patch.length+context.length+c.contract.length)/3),output:policy.ptc.estimateOutput})
+  const binding={policy,spent:s.usage.total,session:origin.session,run:s.run,attempt,parent:s.digest,ticketHash,base:c.base,
     proofs:path.map(d=>hash(read(inside(d,'hashes.json')))),files:a.files,context:a.context,contextHash:hash(context),
     digest,accountCap,note:r.note,review:'deepseek-account/deepseek-flash, once',regression:a.regression}
   const seal=hash(JSON.stringify(binding))
   const details={...binding,seal}
-  return {a,patch,details,resume:{policy:c.policy,history:path,run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
+  return {a,patch,details,resume:{policy,history:path,run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details}}
 }
@@ -190,6 +196,7 @@ export async function resumeCommand(args,origin,signal,ops=local){
       '实施范围 '+a.files.join(', ')+' 和 '+a.slug+' 新测。',
       '外发本票契约、差异、测试摘要和片段 '+d.context.join(', '),
       '确认后断网 Docker 红绿与回归，通过后向 DeepSeek PTC 发一次评审，费用另计。不合并。',
+      '本次续验预算（含新增或更新的限制，金额为百万分之一元，时间为毫秒） '+JSON.stringify(d.policy),
       '已用 '+d.spent+' / '+d.accountCap+' Token。若同意，亲自发送下一行。未发送即不执行。',
       '/paes-resume '+d.run+' approve '+d.seal].join('\n')
   }

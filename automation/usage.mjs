@@ -2,6 +2,8 @@
 import fs from 'node:fs'
 import {inside,read,hash} from './projects.mjs'
 
+export const reviewReserve=6000
+export const events=dir=>read(inside(dir,'events.jsonl')).trim().split('\n').filter(Boolean).map(JSON.parse)
 export const count=n=>Number.isSafeInteger(n)&&n>=0
 export function turnUsage(role,entries){
   const billed=new Map()
@@ -18,7 +20,7 @@ export function turnUsage(role,entries){
 
 const roles={pi:'Pi',ptc:'PTC',codex:'Codex'}
 const label=s=>typeof s==='string'&&/^[\w.-]{1,48}$/.test(s)
-export function bill(path,records,origin,cap,reserve=6000){
+export function bill(path,records,origin,cap,reserve=reviewReserve){
   const u={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0,codex:0,cap,
     inFlight:0,unpriced:false,reserve,missing:[],financialGaps:['DSH 订阅/API'],requests:[],periods:[],fees:{},subscriptionUnits:null}
   const periods=new Map(),seen=new Map(),charges=new Map()
