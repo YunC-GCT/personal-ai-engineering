@@ -2,7 +2,9 @@
 import fs from 'node:fs'
 import {join,dirname} from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,snapshotDigest} from './projects.mjs'
+import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest} from './projects.mjs'
+import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.mjs'
+export {scanTests}
 import * as local from './adapters.mjs'
 
 export function ticketLocation(a) {
@@ -22,7 +24,7 @@ function openTicket(a,run,base,test,contract) {
   const path=join(folder,'issues','01-'+a.slug+'.md')
   save(join(folder,'spec.md'),'# '+a.title+'\n\n'+a.goal+'\n\n## 范围与验收\n\n'+contract+'\n')
   save(path,['# 01 · '+a.title,'','Type: task','Status: claimed','Blocked by: 无','',
-    '[本票规格](../spec.md)','',a.goal,'','## 验收条件','',
+    '[本票规格](../spec.md)','',contract.split('\n')[0],'',a.goal,'','## 验收条件','',
     '- 新增回归 '+test+' 能复现目标问题，实施后通过。',
     '- 既有回归逐项通过，无未批准的跳过。独立 PTC 复核本次差异与证据。',
     '- 仅交付候选，不改原仓源码、不合并、不推送、不操作硬件。','',
@@ -31,13 +33,17 @@ function openTicket(a,run,base,test,contract) {
   return path
 }
 
-function spec(a,test,base,run) {
-  return [a.title,a.goal,'项目 '+a.project+' / '+a.slug,'基线 '+base,
+function spec(a,test,base,run,version) {
+  return ['契约版本 '+version,a.title,a.goal,'项目 '+a.project+' / '+a.slug,'基线 '+base,
+    '只读输入与外发范围 '+a.context.join(', ')+'。本地验收只读载入项目白名单快照。',
     '允许修改 '+a.files.join(', ')+'。只新增测试 '+test+'。原测试只读。',
     'Pi 接收契约与所列片段 '+a.context.join(', ')+'。独立 PTC 接收相关片段、完整差异和测试摘要。',
+    '目标红灯 '+rulesFor(a).redTest+'，断言 '+rulesFor(a).redAssertion+'。',
+    '必验产物（相对容器 /tmp） '+(a.requiredArtifacts?.join(', ')||'无')+'。',
     'Linux Docker 离线验收。红绿测试与既有回归 '+a.regression.join(', ')+'。不允许跳过必测项。',
     'Pi 使用 openai-codex/gpt-6.2-sol，PTC 使用 deepseek-account/deepseek-flash，各一次。软目标 '+a.budget+' Token，按量费用未定。无自动重试。',
-    '无原仓源码写入、合并、推送、硬件或依赖安装授权。运行编号 '+run].join('\n')
+    '非目标与保护项：禁止改写原仓源码、既有测试、审批与证据，禁止合并、推送、硬件或依赖安装。',
+    '交付目标 '+a.project+' / '+a.slug+' 仅生成本地候选并等待最终批准。运行编号 '+run].join('\n')
 }
 
 function piRequest(contract, context, test) {
@@ -50,19 +56,6 @@ function piRequest(contract, context, test) {
     'Use public interfaces. Do not mock the feature under test. No hardware, privileged commands, network or changes to existing tests.',
     contract, '--- supplied source excerpts ---',context
   ].join('\n')
-}
-export function scanTests(r,red=false) {
-  const log=r.err+'\n'+r.out
-  const results=Array.from(log.matchAll(/^(test\S* \([^)]+\)) [^\r\n]*?\.{3} (ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)\s*$/gm))
-  const count=[...log.matchAll(/^Ran (\d+) tests? in /gm)]
-  check(count.length===1 && results.length>0 && results.length===Number(count[0][1]),'Incomplete unittest output')
-  const ids=results.map(x=>x[1]).sort()
-  check(new Set(ids).size===ids.length,'Duplicate test IDs')
-  if(red) {
-    check(r.code===1 && results.some(x=>x[2]==='FAIL') && results.every(x=>['FAIL','ok'].includes(x[2])) &&
-          /AssertionError/.test(log) && /^FAILED \(failures=\d+\)/m.test(log),'Expected an assertion failure in RED')
-  } else check(r.code===0 && results.every(x=>x[2]==='ok') && /^OK\s*$/m.test(log),'Unexpected failure, skip, timeout or invalid test summary')
-  return ids
 }
 const same=(x,y)=>JSON.stringify(x)===JSON.stringify(y)
 function reviewRequest(contract,context,patch,digest,summary) {
@@ -80,8 +73,18 @@ export function judge(text,digest) {
   return v
 }
 
-export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
-  const test=validate(a)
+export async function deliver(request,gate,signal,origin,ops=local,resume=null) {
+  const initialRequest=structuredClone(request)
+  const session=origin.session
+  const {extendWrite=[],...a}=structuredClone(request)
+  const test=validate(initialRequest)
+  const rules=rulesFor(a)
+  if(extendWrite.length){a.files.push(...extendWrite);validate(a)}
+  const unchanged=()=>{
+    check(origin.session===session,'Changed authorization: session')
+    for(const key of new Set([...Object.keys(initialRequest),...Object.keys(request)]))
+      check(same(initialRequest[key],request[key]),'Pending approval for changed field: '+key)
+  }
   check(Number.isSafeInteger(origin.tokens)&&origin.tokens>=0,'Missing root usage. Check the DSH session.')
   if(!resume)check(!fs.existsSync(ticketLocation(a)),'Ticket already exists. Use /paes-status.')
   const run=resume?.run??new Date().toISOString().replace(/[-:.TZ]/g,'').slice(0,14)+'-'+randomUUID().slice(0,8)
@@ -113,6 +116,7 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
     log('waiting-approval',{phase})
     const granted=await gate(reason)
     log('decision',{phase,granted:granted===true,request:hash(reason),outcome:gate.outcome})
+    unchanged()
     check(granted===true,'Approval declined or unavailable')
     signal?.throwIfAborted()
   }
@@ -134,6 +138,12 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
   }
   try {
     log('start',{origin,slug:a.slug,project:a.project,run,attempt:resume?.attempt??0})
+    if(a.intent==='discuss'){
+      phase='discussion'
+      record('contract.json',{...a,origin,run})
+      log('decision',{phase,granted:false,outcome:'discuss'})
+      return finish('DISCUSSION','Discussion only. No ticket or dispatch.')
+    }
     if(resume){
       ticket=resume.ticket;approvedTicket=resume.ticketHash;approvedSpec=resume.specHash
       check(sameTicket(),'Original ticket changed')
@@ -143,15 +153,19 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
     baseline=await local.snapshot(a.project,code,signal)
     record('baseline.json',baseline)
     if(a.project==='demo') fs.copyFileSync(join(here,'demo/probe.py'),join(checks,'probe.py'))
-    const initial=snapshotDigest(code), trusted=snapshotDigest(checks)
+    if(rules.artifacts.length)fs.copyFileSync(join(here,'verify_artifacts.py'),join(checks,'verify_artifacts.py'))
+    const initial=manifestDigest(baseline.manifest), trusted=snapshotDigest(checks)
     const locked=hash(fs.readFileSync(compose))
     if(resume)check(resume.initial===initial && resume.trusted===trusted && resume.locked===locked &&
       baseline.base===resume.base,'Original snapshot or test policy changed')
     const verifyInputs=expected=>{
+      unchanged()
       signal?.throwIfAborted()
       if(ticket)check(sameTicket(),'Ticket changed')
-      for(const [name,digest] of proofs)
-        check(hash(fs.readFileSync(inside(dir,name)))===digest,'Changed evidence: '+name)
+      for(const [name,digest] of proofs){
+        const path=inside(dir,name)
+        check(fs.existsSync(path)&&hash(fs.readFileSync(path))===digest,'Changed evidence: '+name)
+      }
       check(snapshotDigest(code)===expected && snapshotDigest(checks)===trusted &&
         hash(fs.readFileSync(compose))===locked,'Snapshot, checks or Docker policy changed')
     }
@@ -164,25 +178,31 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
     check(material.length<=60000,'Shorten prompt excerpts')
     for(const f of a.files)check(!baseline.manifest[f]||a.context.some(x=>x.split(':')[0]===f),'Include source for '+f)
     if(resume)check(hash(material)===resume.approval.contextHash,'Approved context changed')
-    const contract=spec(a,test,baseline.base,run)+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
-    record('contract.json',{...a,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
-    const piInput=resume?'':piRequest(contract,material,test)
-    const current=JSON.stringify(a)
+    const version=hash(JSON.stringify({run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
+    const contract=spec(a,test,baseline.base,run,version)+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
+    record('contract.json',{...a,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
+    const piInput=resume?'':clean(piRequest(contract,material,test))
     const budgetUsed=()=>[usage.root,usage.pi,usage.ptc].reduce((n,x)=>n+(x??0),0)
     if(!resume){
       record('pi-input.txt',piInput)
       check(budgetUsed()+Math.ceil((piInput.length+material.length)/3)+5800<a.budget,'Insufficient budget including review reserve')
       phase='contract'
-      await ask('批准本票、立票写入及一次 Pi 实施？\n'+contract+
+      const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)))+
+        '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract
+      await ask('批准本票、立票写入及一次 Pi 实施？\n'+baseScope+
         '\n写入 '+ticketLocation(a)+'。已知主会话累计 '+usage.root+' Token，尚不含后续回复。'+
         '\n审批前请核对外发原文 '+join(dir,'pi-input.txt')+'\n输入 SHA-256 '+hash(piInput)+'\n另需确认补丁才可执行测试和外发评审。')
+      if(extendWrite.length){
+        phase='scope-approval'
+        await ask('例外审批：仅增加写入 '+extendWrite[0]+'。其余范围与禁止项保持不变。\n'+contract+'\n输入 SHA-256 '+hash(piInput))
+      }
       await local.checkDrift(a,baseline,test,signal)
-      check(JSON.stringify(a)===current && read(join(dir,'pi-input.txt'))===piInput,'Changed approved inputs')
+      check(read(join(dir,'pi-input.txt'))===piInput,'Changed approved inputs')
       verifyInputs(initial)
       ticket=openTicket(a,run,baseline.base,test,contract)
       approvedTicket=hash(fs.readFileSync(ticket))
       approvedSpec=hash(fs.readFileSync(inside(ticketLocation(a),'spec.md')))
-      log('ticket',{ticket})
+      log('ticket',{ticket,version})
     }
     phase='preflight'
     const env=await ops.checkLocal(signal,!!resume)
@@ -191,29 +211,29 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
     async function tests(label,ids,expected,red=false) {
       phase=label
       verifyInputs(expected);log(label+'-start')
-      const result=await ops.verify(dir,['-m','unittest','-v',...ids],signal)
+      const needArtifacts=label==='green'&&rules.artifacts.length>0
+      const args=needArtifacts?['/checks/verify_artifacts.py',ids[0],...rules.artifacts]:['-m','unittest','-v',...ids]
+      const result=await ops.verify(dir,args,signal)
       const logText=result.err+'\n'+result.out
       record(label+'.log',logText)
       verifyInputs(expected)
+      const files=needArtifacts?verifiedArtifacts(result,rules.artifacts):null
       const seen=scanTests(result,red)
-      summary[label]={exit:result.code,tests:seen,sha256:hash(logText)}
+      summary[label]={source:'executed',exit:result.code,tests:seen,sha256:hash(logText)}
+      if(files)summary[label].verifiedArtifacts=files
       if(label==='green'){
         const artifacts=Array.from(logText.matchAll(/^([a-zA-Z0-9_/-]+\/result\.json) sha256=([0-9a-f]{64})\s*$/gm),
           m=>({path:m[1],sha256:m[2]}))
         if(artifacts.length)summary[label].reportedArtifacts=artifacts.slice(0,12)
       }
-      if(red){
-        const failures=Array.from(logText.matchAll(/^FAIL: (test\S* \([^)]+\))/gm),m=>m[1])
-        check(failures.length>0 && failures.every(t=>seen.includes(t)),'Cannot identify the failing tests')
-        summary[label].assertionFailures=failures
-      }
+      if(red)summary[label].assertionFailures=targetFailures(result,ids[0],rules)
       log(label,summary[label])
       return seen
     }
     let regression
     if(resume){
       regression=resume.baseline.tests
-      summary.baseline={exit:0,tests:regression,sha256:resume.baseline.sha256}
+      summary.baseline={source:'reused',exit:0,tests:regression,sha256:resume.baseline.sha256}
       record('baseline.log',resume.baselineLog)
       log('baseline-reused',summary.baseline)
     }else regression=await tests('baseline',a.regression,initial)
@@ -229,7 +249,9 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
       record('pi-usage.json',proposal.meta)
       check(proposal.valid,'Pi returned no verified final response. No retry.')
       verifyInputs(initial)
-      proposed=local.jsonOnly(clean(proposal.text)).edits
+      const response=local.jsonOnly(clean(proposal.text))
+      for(const key of Object.keys(response))check(key==='edits','Pending approval for proposal change: '+key)
+      proposed=response.edits
     }
     const {out,patch}=applyEdits(code,a.files,test,proposed)
     digest=hash(patch)
@@ -244,31 +266,38 @@ export async function deliver(a,gate,signal,origin,ops=local,resume=null) {
       '\n外发范围为上述已批契约和片段、此补丁、测试 ID 与结果摘要。已知用量 '+budgetUsed()+' / '+a.budget+
       '，费用另计。禁止合并。\n'+patch.slice(0,1100)+(patch.length>1100?'\n…完整差异见本地文件':''))
     const guard=async expected=>{
-      verifyInputs(expected)
       await local.checkDrift(a,baseline,test,signal)
+      verifyInputs(expected)
     }
     await guard(initial)
     const testID=test.slice(0,-3).replaceAll('/','.')
     save(inside(code,test),out.get(test))
-    const red=await tests('red',[testID],snapshotDigest(code),true)
+    const frozen={...baseline.manifest,[test]:hash(out.get(test))}
+    const red=await tests('red',[testID],manifestDigest(frozen),true)
     for (const [f,text] of out) if(f!==test) {
       const p=inside(code,f)
       fs.mkdirSync(dirname(p),{recursive:true})
       fs.writeFileSync(p,text)
+      frozen[f]=hash(text)
     }
-    const greenDigest=snapshotDigest(code)
+    const greenDigest=manifestDigest(frozen)
     const green=await tests('green',[testID],greenDigest)
     check(same(red,green),'RED and GREEN test sets differ')
     check(same(regression,await tests('regression',a.regression,greenDigest)),'Regression set changed')
     if(a.project==='demo'){
       phase='probe'
+      verifyInputs(greenDigest)
       const result=await ops.verify(dir,['/checks/probe.py'],signal)
+      const probeLog=result.err+'\n'+result.out
+      record('probe.log',probeLog)
+      verifyInputs(greenDigest)
       check(result.code===0 && result.out.trim()==='4 independent examples passed','Independent probe failed')
-      summary.probe={exit:0,observed:result.out.trim()}
+      summary.probe={source:'executed',exit:0,sha256:hash(probeLog),observed:result.out.trim()}
       log('probe',summary.probe)
     }
     await guard(greenDigest)
-    record('verification.json',{digest,greenDigest,summary})
+    record('verification.json',{version,baseline:{base:baseline.base,snapshot:initial},parent:resume?.parent??null,
+      digest,greenDigest,rules,environment:{imageTest:env.imageTest,compose:locked,checks:trusted},summary})
     phase='ptc'
     const packet=clean(reviewRequest(contract,material,patch,digest,summary))
     check(packet.length<90000 && budgetUsed()+Math.ceil(packet.length/3)+1200<a.budget,'PTC reserve exhausted')

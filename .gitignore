@@ -17,10 +17,12 @@
 !/automation/README.md
 !/automation/*.mjs
 !/automation/review.ps1
+!/automation/verify_artifacts.py
 !/automation/demo/
 /automation/demo/*
 !/automation/demo/probe.py
 !/automation/demo/scale.py
+!/automation/demo/offset.py
 !/automation/demo/tests/
 /automation/demo/tests/*
 !/automation/demo/tests/__init__.py

@@ -1,3 +1,4 @@
+import {count} from './usage.mjs'
 import {spawn} from 'node:child_process'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
@@ -66,7 +67,7 @@ const gitRead=async(root,args,signal)=>{
   return r.out
 }
 export async function filesOf(project,signal) {
-  if(project==='demo') return ['scale.py','tests/test_scale.py','tests/__init__.py']
+  if(project==='demo') return ['scale.py','offset.py','tests/test_scale.py','tests/__init__.py']
   const root=rootFor(project)
   const tracked=await gitRead(root,['ls-files','-z','--cached'],signal)
   const extra=await gitRead(root,['ls-files','-z','--others','--exclude-standard','--','shared','tests'],signal)
@@ -147,9 +148,18 @@ export function parsePi({out,code},provider='openai-codex',model='gpt-6.2-sol') 
   const events=out.trim().split(/\r?\n/).filter(Boolean).map(jsonOnly)
   const turns=events.filter(e=>e.type==='message_end'&&e.message?.role==='assistant')
   const message=turns.at(-1)?.message
-  const usage=message?.usage
-  const tokens=usage?.totalTokens ?? (usage?.input+usage?.output+(usage?.cacheRead??0)+(usage?.cacheWrite??0))
-  const meta={provider:message?.provider,model:message?.model,tokens:Number.isFinite(tokens)?tokens:null,stop:message?.stopReason,code}
+  const billed=new Map()
+  for(const {message:m} of turns){
+    const u=m.usage
+    const fields=[u?.input,u?.output,u?.cacheRead??0,u?.cacheWrite??0]
+    const n=count(u?.totalTokens)?u.totalTokens:fields.every(count)?fields.reduce((s,v)=>s+v,0):null
+    // Equal counts without an ID may represent different calls.
+    const id=m.responseId||m.id||Symbol()
+    billed.set(id,billed.has(id)&&billed.get(id)!==n?null:n)
+  }
+  const counts=[...billed.values()]
+  const tokens=counts.length&&counts.every(count)?counts.reduce((s,n)=>s+n,0):null
+  const meta={provider:message?.provider,model:message?.model,turns:counts,tokens,stop:message?.stopReason,code}
   const valid=code===0 && turns.length===1 && meta.provider===provider && meta.model===model &&
     meta.stop==='stop' && events.some(e=>e.type==='agent_end') && !events.some(e=>['tool_execution_start','auto_retry_start'].includes(e.type))
   return {meta,valid,text:valid?message.content.filter(c=>c.type==='text').map(c=>c.text).join(''):''}
@@ -178,7 +188,8 @@ export function parseReview({out,err,code}) {
   const usage=err.split(/\r?\n/).filter(l=>l.startsWith('PAES_METER ')).map(l=>jsonOnly(l.slice(11)))
   const meta={code,session:final?.sessionId,profile:'paes-ptc-once',stop:final?.reason?.kind,
     model:usage[0]?.model,provider:usage[0]?.provider,
-    tokens:usage.length && usage.every(m=>Number.isSafeInteger(m.usage?.totalTokens)) ?
+    turns:usage.map(m=>m.usage?.totalTokens??null),
+    tokens:usage.length && usage.every(m=>count(m.usage?.totalTokens)) ?
       usage.reduce((n,m)=>n+m.usage.totalTokens,0) : null}
   const valid=code===0 && final?.type==='final' && meta.stop==='completed' &&
     events.some(e=>e.type==='session'&&e.sessionId===meta.session) &&

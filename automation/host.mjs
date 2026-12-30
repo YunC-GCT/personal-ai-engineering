@@ -27,7 +27,7 @@ export function attach(child, run=deliver, ready=()=>{}) {
     if(kind==='choice'&&busy?.id===id&&busy.nonce===m.nonce&&busy.reply){
       const cb=busy.reply;busy.reply=null
       busy.gate.outcome=m.outcome
-      cb(m.granted===true)
+      cb(m.granted===true && m.outcome==='allowed-once')
       return
     }
     if(kind!=='tool' || !['paes_scope','paes_delivery','paes_status','paes_resume'].includes(tool))return
@@ -55,6 +55,7 @@ export function attach(child, run=deliver, ready=()=>{}) {
       }
       rootFor(args.project)
       if(tool==='paes_scope'){
+        check(Object.keys(args).every(k=>['project','files'].includes(k)),'Invalid scope request')
         const files=args.files??[]
         check(Array.isArray(files)&&files.length<=8&&files.every(f=>typeof f==='string' && f.length<=218),'Limit source requests')
         const list=await filesOf(args.project,signal)

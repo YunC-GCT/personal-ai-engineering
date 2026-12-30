@@ -64,8 +64,8 @@ const mockOps=()=>({
   verify:async (dir,args)=>{
     if(args[0]==='/checks/probe.py')return {code:0,out:'4 independent examples passed',err:''}
     const red=args.at(-1)!=='tests.test_scale' && read(join(dir,'code/scale.py')).includes('if not factor')
-    const id='test_one ('+args.at(-1)+'.Example)'
-    return {code:red?1:0,err:'',out:id+' ... '+(red?'FAIL\nFAIL: '+id+'\nAssertionError':'ok')+
+    const id='test_zero ('+args.at(-1)+'.Example)'
+    return {code:red?1:0,err:'',out:id+' ... '+(red?'FAIL\nFAIL: '+id+'\n    self.assertEqual(scale(7, 0), 0)\nAssertionError: 7 != 0':'ok')+
       '\nRan 1 test in 0.1s\n'+(red?'FAILED (failures=1)':'OK')}
   }
 })
@@ -102,7 +102,7 @@ test('missing usage, budget exhaustion, edited evidence, stale or rejected PTC a
 test('offline adapters + real Docker red green regression probe', {skip:!process.argv.includes('--docker')},async()=>{
   let approvals=0
   const a=demo()
-  const r=await run(a,async()=>{approvals++;return true},{...local,implement:fakePi,review:fakeReview})
+  const r=await run(a,async()=>{approvals++;return true},{...local,checkLocal:s=>local.checkLocal(s,true),implement:fakePi,review:fakeReview})
   console.log(JSON.stringify(r))
   assert.equal(r.status,'WAIT_FINAL_APPROVAL');assert.equal(approvals,2)
   const proof=JSON.parse(read(join(r.dir,'verification.json')))
@@ -128,10 +128,16 @@ test('scoped query and one human-approved resume reuse the exact ticket, baselin
   const rev={parent:r.digest,note:'isolated fixture',edits:[
     {path:'tests/test_'+a.slug.replace('-','_')+'.py',before:'scale(7, 0)',after:'scale(9, 0)'}]}
   fs.writeFileSync(file,JSON.stringify(rev),{flag:'wx'})
-  const preview=await resumeCommand({ref:r.run},who,signal,ops)
+  const beforePreview=[read(r.ticket),read(join(r.dir,'hashes.json')),fs.readdirSync(revisions)]
+  const noOps={verify:()=>assert.fail('preview ran tests'),implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC')}
+  const preview=await resumeCommand({ref:r.run},who,signal,noOps)
+  assert.equal(await resumeCommand({ref:r.run},who,signal,noOps),preview)
+  assert.deepEqual([read(r.ticket),read(join(r.dir,'hashes.json')),fs.readdirSync(revisions)],beforePreview)
   const seal=preview.split(' ').at(-1)
   assert.match(seal,/^[a-f0-9]{64}$/)
   assert(!fs.existsSync(join(r.dir,'resume-1')))
+  await assert.rejects(resumeCommand({ref:r.run,seal},{...who,tokens:901},signal,ops),/changed preview/)
+  await assert.rejects(resumeCommand({ref:r.run,seal},{...who,session:'different'},signal,ops),/No matching/)
   const go=()=>resumeCommand({ref:r.run,seal},who,signal,{...ops,implement:()=>assert.fail('duplicate Pi')})
   fs.writeFileSync(file,JSON.stringify({...rev,note:'changed'}))
   await assert.rejects(go(),/changed preview/)
@@ -142,6 +148,11 @@ test('scoped query and one human-approved resume reuse the exact ticket, baselin
   const s=inspect(r.run,who)
   assert.equal(s.state.ticket,r.ticket)
   assert.equal(s.state.attempt,1)
+  const report=JSON.parse(read(join(s.state.dir,'verification.json')))
+  assert.equal(report.parent,r.digest)
+  assert.notEqual(report.digest,r.digest)
+  assert.equal(report.summary.baseline.source,'reused')
+  for(const stage of ['red','green','regression','probe'])assert.equal(report.summary[stage].source,'executed')
   assert.equal(s.state.usage.total,1257)
   assert.equal(s.all.filter(e=>e.step==='baseline-start').length,1)
   assert.equal(s.all.filter(e=>e.step==='ptc-dispatched').length,1)
@@ -161,4 +172,287 @@ test('cancelled approval, unknown checkpoint and ambiguous spending cannot initi
   fs.appendFileSync(join(r.dir,'events.jsonl'),JSON.stringify({step:'pi-dispatched'})+'\n')
   assert.equal(inspect(r.run,origin).state.usage.total,null)
   await assert.rejects(prepare(r.run,origin,new AbortController().signal),/checkpoint/)
+})
+
+test('contract separates discussion, declined and expired approvals, and records scope before release',async()=>{
+  const input=demo(),requests=[]
+  const src=read(join(rootFor('demo'),'scale.py'))
+  const ops={implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC')}
+  for(const outcome of ['discuss','rejected','expired']){
+    const gate=Object.assign(async reason=>{requests.push(reason);return false},{outcome})
+    const r=await run({...input,intent:outcome==='discuss'?'discuss':'execute'},gate,ops)
+    assert.equal(r.status,outcome==='discuss'?'DISCUSSION':'BLOCKED')
+    const events=inspect(r.run,origin).all
+    assert.equal(events.find(e=>e.step==='decision').outcome,outcome)
+    assert(!events.some(e=>e.step.endsWith('-dispatched')||e.step==='ticket'))
+    assert(!fs.existsSync(join(rootFor('demo'),'.scratch',input.slug)))
+  }
+  assert.equal(requests.length,2)
+  for(const key of ['契约版本','非目标','基线','只读','允许修改','交付','openai-codex','deepseek-account','tests.test_scale','30000','tests/test_scale.py'])
+    assert(requests[0].includes(key),key)
+  assert.equal(read(join(rootFor('demo'),'scale.py')),src)
+})
+
+test('contract blocks changes to authority at dispatch and accepts a separate narrow write extension',async()=>{
+  const sent=[]
+  const ops={...mockOps(),implement:async p=>{sent.push(p);return fakePi(p)}}
+  const a={...demo(),context:['scale.py','offset.py']}
+  for(const [k,v] of Object.entries({approved:true,dependencies:['new-lib'],account:'other',destination:'elsewhere',acceptance:'skip'})){
+    await assert.rejects(run({...a,[k]:v},async()=>true,ops),new RegExp(k))
+  }
+  for(const [key,value] of Object.entries({budget:40000,project:'sit',slug:'changed',files:['offset.py'],regression:['tests.test_other']})){
+    const b=structuredClone(a)
+    const r=await run(b,async()=>{b[key]=value;return true},ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,new RegExp(key))
+    assert.equal(r.ticket,undefined)
+  }
+  const b={...a,extendWrite:['offset.py']}
+  const denied=await run(b,async reason=>!reason.includes('例外审批'),ops)
+  assert.equal(denied.ticket,undefined)
+  assert.equal(sent.length,0)
+  const prompts=[]
+  const ok=await run(b,async reason=>{prompts.push(reason);return true},ops)
+  assert.equal(ok.status,'WAIT_FINAL_APPROVAL',ok.detail)
+  assert.equal(prompts.length,3)
+  assert.match(prompts[1],/例外审批.*offset\.py/)
+  assert.match(sent[0],/允许修改 scale\.py, offset\.py/)
+  assert.match(sent[0],/def offset/)
+  const v=inspect(ok.run,origin)
+  assert.equal(v.all.filter(e=>e.step==='ticket').length,1)
+  assert.deepEqual(v.c.files,['scale.py','offset.py'])
+  assert(read(ok.ticket).includes(v.c.version))
+  await assert.rejects(run({...demo(),extendWrite:['tests/test_scale.py']},async()=>true,ops),/scope/)
+  assert.equal(sent.length,1)
+})
+
+test('native tool approval is single-use and outbound material cannot contain secrets or escaped paths',async()=>{
+  const {EventEmitter,once}=await import('node:events')
+  const {randomUUID}=await import('node:crypto')
+  const {attach}=await import('./host.mjs')
+  const child=Object.assign(new EventEmitter(),{connected:true,send(m){child.emit('reply',m)}})
+  const replies=[],sent=[]
+  attach(child, (a,gate,signal,o)=>deliver(a,gate,signal,o,{...mockOps(),implement:async p=>{sent.push(p);return fakePi(p)}}))
+  const invoke=async (tool,args,choose)=>{
+    const id=randomUUID()
+    let message={kind:'tool',id,tool,args,origin}
+    for(;;){
+      const waiting=once(child,'reply')
+      child.emit('message',message)
+      const [res]=await waiting
+      replies.push(res)
+      if(res.kind==='result')return res.text
+      assert.equal(res.kind,'ask')
+      message={kind:'choice',id,nonce:res.nonce,...choose(res)}
+    }
+  }
+  let stale
+  const allow=m=>{stale=m;return {granted:true,outcome:'allowed-once'}}
+  const source=await invoke('paes_scope',{project:'demo',files:['scale.py','offset.py']},allow)
+  assert.match(source,/def scale/);assert.match(source,/def offset/)
+  const forgery=await invoke('paes_delivery',demo(),()=>{
+    child.emit('message',{...stale,kind:'choice',granted:true,outcome:'allowed-once'})
+    return {granted:true,outcome:'rejected'}
+  })
+  assert.equal(JSON.parse(forgery).status,'BLOCKED')
+  const secret='sk-'+'x'.repeat(24)
+  for(const args of [{...demo(),goal:secret},{...demo(),files:['../scale.py']},{...demo(),approved:true}]){
+    assert.match(await invoke('paes_delivery',args,allow),/BLOCKED/)
+  }
+  assert(!JSON.stringify(replies).includes(secret))
+  assert.equal(sent.length,0)
+  const tmp=fs.mkdtempSync(join(runtime,'temp','escape-'))
+  fs.symlinkSync(rootFor('demo'),join(tmp,'linked'),'junction')
+  try{assert.throws(()=>inside(tmp,'linked/scale.py'),/Links/)}finally{fs.unlinkSync(join(tmp,'linked'));fs.rmdirSync(tmp)}
+  const a=demo()
+  let reviews=0
+  const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{
+    const reply=await fakePi(p)
+    reply.text=reply.text.replace('scale.py','offset.py')
+    return reply
+  },review:async()=>{reviews++}})
+  assert.equal(r.status,'BLOCKED')
+  assert.match(r.detail,/offset\.py/)
+  assert.equal(reviews,0)
+  assert(!fs.existsSync(join(r.dir,'candidate.patch')))
+})
+
+test('status replays the SIT bill once, with known overspend and missing invoice',async()=>{
+  const a={...demo(),budget:90000}
+  const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{
+    const reply=await fakePi(p)
+    reply.meta={tokens:11584}
+    return reply
+  },review:async p=>{
+    const reply=await fakeReview(p)
+    reply.meta={session:'review-fixture',tokens:39101}
+    return reply
+  }})
+  const who={...origin,tokens:54837,cached:43136}
+  const before=[read(r.ticket),read(join(r.dir,'events.jsonl'))]
+  const status=statusText(r.run,who)
+  assert.match(status,/DSH 54837.*43136.*Pi 11584.*PTC 39101/)
+  assert.match(status,/累计 105522 \/ 90000 Token.*超出 15522/)
+  assert.match(status,/API.*未知/)
+  assert.match(status,/订阅.*未知/)
+  assert.equal(statusText(r.run,who),status)
+  assert.deepEqual([read(r.ticket),read(join(r.dir,'events.jsonl'))],before)
+  assert.throws(()=>statusText(r.run,{...who,session:'different'}))
+})
+
+test('status counts every paid turn, rejected attempt, re-review and analysis, with shared quota once',async()=>{
+  const a=demo()
+  const parsed=local.parsePi({code:1,out:[{id:'p1',usage:{input:10,output:5,cacheRead:4,cacheWrite:1}},
+    {id:'p2',usage:{totalTokens:30},stopReason:'error'}].map(m=>JSON.stringify({
+      type:'message_end',message:{role:'assistant',...m}
+    })).join('\n')})
+  const r=await run(a,async()=>true,{...mockOps(),implement:async()=>parsed})
+  assert.equal(r.status,'BLOCKED')
+  const who={...origin,tokens:110,cached:45}
+  const file=join(r.dir,'events.jsonl')
+  const record=event=>fs.appendFileSync(file,JSON.stringify(event)+'\n')
+  const receipt=(agent,n,tokens)=>{
+    const name=agent+'-usage-'+n+'.json'
+    fs.writeFileSync(join(r.dir,name),JSON.stringify({tokens,period:{account:'shared',window:'week1',remaining:15},
+      subscriptionUnits:1,apiFee:{currency:'CNY',micros:2000}}))
+    const event={step:agent+'-dispatched',receipt:name}
+    record(event);record(event)
+  }
+  receipt('ptc',1,40);receipt('ptc',2,50);receipt('codex',1,60)
+  const status=statusText(r.run,who)
+  assert.equal(inspect(r.run,who).state.usage.total,310)
+  assert.match(status,/Pi 50.*PTC 90.*Codex 60/)
+  assert.match(status,/Pi.*20.*30/)
+  assert.match(status,/订阅.*3.*API.*0\.006.*CNY/)
+  assert.equal(status.match(/shared.*week1.*15/g)?.length,1)
+  assert.match(status,/部分|未覆盖/)
+  assert.equal(statusText(r.run,who),status)
+  record({step:'ptc-dispatched',receipt:'ptc-usage-3.json'})
+  const incomplete=statusText(r.run,who)
+  assert.match(incomplete,/待对账.*已知 310/)
+  assert.match(incomplete,/ptc-usage-3/)
+  assert.equal(inspect(r.run,who).state.usage.total,null)
+})
+
+test('formal evidence identifies current inputs, environment, rules and reuse, never an unbound success',async()=>{
+  const a=demo()
+  const r=await run(a,async()=>true,mockOps())
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  const v=JSON.parse(read(join(r.dir,'verification.json')))
+  assert.equal(v.baseline.base,'PAES DEMO')
+  assert.equal(v.baseline.snapshot,inspect(r.run,origin).c.initial)
+  assert.equal(v.environment.imageTest,local.testImage)
+  assert.equal(v.parent,null)
+  assert.equal(v.rules.redTest,'test_zero')
+  assert.deepEqual(v.rules.regression,a.regression)
+  assert.equal(v.summary.baseline.source,'executed')
+  assert.equal(v.summary.green.source,'executed')
+  assert.equal(v.digest,r.digest)
+  assert.equal(hash(read(join(r.dir,'probe.log'))),v.summary.probe.sha256)
+  assert.equal(v.version,inspect(r.run,origin).c.version)
+  fs.unlinkSync(join(r.dir,'green.log'))
+  assert.equal(inspect(r.run,origin).state.status,'UNCONFIRMED')
+  assert.match(statusText(r.run,origin),/green\.log/)
+})
+
+test('formal RED rejects unrelated assertions, skips, errors and truncated output before review',async()=>{
+  const ops=mockOps()
+  for(const [label,bad,reason] of [
+    ['unrelated','test_zero (M.C) ... FAIL\nFAIL: test_zero (M.C)\nAssertionError: unrelated\nRan 1 test in 0.1s\nFAILED (failures=1)',/target|assertion/],
+    ['skip','test_zero (M.C) ... skipped\nRan 1 test in 0.1s\nOK (skipped=1)',/assertion|skip/],
+    ['error','test_zero (M.C) ... ERROR\nRan 1 test in 0.1s\nFAILED (errors=1)',/assertion|error/],
+    ['truncated','test_zero (M.C) ... FAIL\nFAIL: test_zero (M.C)\nAssertionError\nRan 1 test in 0.1s\nFAILED (failures=1) ... truncated',/assertion|summary/]
+  ]){
+    let review=0
+    const r=await run(demo(),async()=>true,{...ops,verify:async(d,args)=>args.at(-1)==='tests.test_scale'?
+      ops.verify(d,args):{code:1,out:bad,err:''},review:async()=>{review++}})
+    assert.equal(r.phase,'red',label)
+    assert.match(r.detail,reason)
+    assert.equal(r.status,'BLOCKED');assert.equal(review,0)
+  }
+})
+
+test('real Docker checks mandatory files before exit and ignores undeclared development files',
+  {skip:!process.argv.includes('--docker')},async()=>{
+    const path=join(rootFor('demo'),'sitecustomize.py')
+    fs.writeFileSync(path,'raise SystemExit("unapproved development input")\n',{flag:'wx'})
+    try{
+      const a={...demo(),requiredArtifacts:['result.json']}
+      const ops={...local,checkLocal:s=>local.checkLocal(s,true),implement:fakePi,review:fakeReview}
+      const missing=await run(a,async()=>true,ops)
+      assert.equal(missing.phase,'green',missing.detail)
+      assert.equal(missing.status,'BLOCKED')
+      assert.match(missing.detail,/artifact/)
+      assert(!fs.existsSync(join(missing.dir,'review-input.txt')))
+      const r=await run({...demo(),requiredArtifacts:a.requiredArtifacts},async()=>true,{...ops,implement:async p=>{
+        const reply=await fakePi(p)
+        const body=JSON.parse(reply.text)
+        body.edits[1].after+='        from pathlib import Path\n        Path("/tmp/result.json").write_text("ok")\n'
+        reply.text=JSON.stringify(body)
+        return reply
+      }})
+      assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+      assert(!fs.existsSync(join(r.dir,'code/sitecustomize.py')))
+      const proof=JSON.parse(read(join(r.dir,'verification.json')))
+      assert.deepEqual(proof.summary.green.verifiedArtifacts,[{path:'result.json',sha256:hash('ok')}])
+    }finally{fs.unlinkSync(path)}
+  })
+
+test('frozen scope rejects weakened or deleted regression, undeclared input, missing logs and stale review',async()=>{
+  const ops=mockOps()
+  for(const [label,modify,expected] of [
+    ['deleted',d=>fs.unlinkSync(join(d,'code/tests/test_scale.py')),/Snapshot/],
+    ['weakened',d=>fs.writeFileSync(join(d,'code/tests/test_scale.py'),'# removed assertions'),/Snapshot/],
+    ['unlisted',d=>fs.writeFileSync(join(d,'code/other.py'),'# undeclared'),/Snapshot/],
+    ['missing log',d=>fs.unlinkSync(join(d,'baseline.log')),/baseline.log/],
+    ['changed patch',d=>fs.appendFileSync(join(d,'candidate.patch'),'drift'),/candidate.patch/]
+  ]){
+    let dir,review=0
+    const r=await run(demo(),async reason=>{
+      if(reason.includes('先检查补丁'))modify(dir)
+      return true
+    },{...ops,verify:(d,args)=>{dir=d;return ops.verify(d,args)},review:async()=>{review++}})
+    assert.equal(r.status,'BLOCKED',label)
+    assert.match(r.detail,expected)
+    assert.equal(review,0)
+    assert(!fs.existsSync(join(r.dir,'red.log')))
+  }
+  const r=await run(demo(),async()=>true,ops)
+  assert.equal(inspect(r.run,origin).state.status,'WAIT_FINAL_APPROVAL')
+  fs.appendFileSync(join(r.dir,'code/scale.py'),'# stale')
+  assert.equal(inspect(r.run,origin).state.status,'UNCONFIRMED')
+})
+
+test('status deduplicates provider IDs and treats conflicting or missing turn counts as unknown',async()=>{
+  const p=(id,tokens)=>JSON.stringify({type:'message_end',message:{role:'assistant',responseId:id,usage:{totalTokens:tokens}}})
+  const billFor=async lines=>{
+    const proposal=local.parsePi({code:1,out:lines.join('\n')})
+    const r=await run(demo(),async()=>true,{...mockOps(),implement:async()=>proposal})
+    return inspect(r.run,origin).state.usage
+  }
+  const first=p('q1',90)
+  assert.equal((await billFor([first,first,p('q2',30)])).total,120)
+  assert.equal((await billFor([first,p('q1',91)])).total,null)
+  const partial=await billFor([first,p('q2',null)])
+  assert.equal(partial.total,null)
+  assert.equal(partial.known,90)
+})
+
+test('native outbound filter blocks structured secret fields before Pi or PTC',async()=>{
+  const key='example-dummy-credential'
+  let dispatches=0
+  const ops={...mockOps(),implement:async p=>{dispatches++;return fakePi(p)}}
+  await assert.rejects(run({...demo(),goal:JSON.stringify({api_key:key})},async()=>true,ops),/secret/)
+  assert.equal(dispatches,0)
+  const r=await run(demo(),async()=>true,{...ops,implement:async p=>{
+    const reply=await fakePi(p)
+    const body=JSON.parse(reply.text)
+    body.edits[0].after+='\n    # {"password":"'+key+'"}'
+    reply.text=JSON.stringify(body)
+    return reply
+  }})
+  assert.equal(r.status,'BLOCKED')
+  assert(!fs.existsSync(join(r.dir,'review-input.txt')))
+  assert(!fs.existsSync(join(r.dir,'candidate.patch')))
+  assert(!JSON.stringify(r).includes(key))
 })

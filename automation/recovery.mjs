@@ -1,7 +1,7 @@
 // Session-scoped views over existing evidence. Only the interactive DSH command can approve a revision.
 import fs from 'node:fs'
 import {join} from 'node:path'
-import {app,runtime,inside,check,read,save,hash,clean,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
+import {app,runtime,inside,check,read,hash,clean,snapshotDigest,compose,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
 import {deliver,ticketLocation,scanTests} from './delivery.mjs'
 import * as local from './adapters.mjs'
 
@@ -12,7 +12,7 @@ const has=(dir,name)=>fs.existsSync(inside(dir,name))
 const events=dir=>read(inside(dir,'events.jsonl')).trim().split('\n').filter(Boolean).map(JSON.parse)
 const hex=/^[0-9a-f]{64}$/
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
-const count=n=>Number.isSafeInteger(n)&&n>=0
+import {count,bill,usageRows} from './usage.mjs'
 function safeFile(path) {
   const f=fs.lstatSync(path)
   check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&f.size<4e6,'Unexpected evidence file')
@@ -33,14 +33,38 @@ function findRun(ref,origin){
   }
   throw Error('No matching run in this session. Open the original PAES chat.')
 }
-function validProof(dir){
-  if(!has(dir,'hashes.json'))return false
-  const map=get(dir,'hashes.json')
-  const required=['result.json','contract.json','baseline.json']
-  for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json'])
-    if(has(dir,f))required.push(f)
-  return required.every(f=>hex.test(map[f]))&&Object.entries(map).every(([name,digest])=>
-    hex.test(digest)&&hash(safeFile(inside(dir,name)))===digest)
+function proofIssue(dir){
+  let file='hashes.json'
+  try{
+    const map=get(dir,file)
+    const required=['result.json','contract.json']
+    const c=get(dir,'contract.json'),r=get(dir,'result.json')
+    // Early archives predate event hashes. Never extend this exception to versioned contracts.
+    if(c.version)required.push('events.jsonl')
+    if(r.status!=='DISCUSSION')required.push('baseline.json')
+    if(c.version && r.status==='WAIT_FINAL_APPROVAL'){
+      required.push('verification.json','baseline.log','red.log','green.log','regression.log','review.json',
+        'environment.json','candidate.patch','ptc-usage.json','review-input.txt')
+      if(c.project==='demo')required.push('probe.log')
+      file='verification.json'
+      const v=get(dir,file)
+      if(v.version!==c.version||v.digest!==r.digest||v.parent!==(r.parent??null)||
+        v.baseline.snapshot!==c.initial||map['candidate.patch']!==v.digest||
+        get(dir,'review.json').patch_sha256!==v.digest)return file
+      file='code'
+      if(snapshotDigest(inside(dir,file))!==v.greenDigest)return file
+      file='checks'
+      if(snapshotDigest(inside(dir,file))!==c.trusted||hash(fs.readFileSync(compose))!==c.locked)return file
+      for(const [label,entry] of Object.entries(v.summary))
+        if(entry.sha256!==map[label+'.log'])return label+'.log'
+    }
+    for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json'])
+      if(has(dir,f))required.push(f)
+    for(file of new Set([...required,...Object.keys(map)])){
+      if(!hex.test(map[file])||hash(safeFile(inside(dir,file)))!==map[file])return file
+    }
+    return null
+  }catch{return file}
 }
 
 export function inspect(ref,origin) {
@@ -51,17 +75,7 @@ export function inspect(ref,origin) {
   const result=has(current,'result.json')?get(current,'result.json'):null
   const records=path.map(d=>has(d,'events.jsonl')?events(d):[])
   const last=records.at(-1).at(-1)
-  const usage={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0}
   const all=records.flat()
-  let unknown=!count(origin.tokens)
-  for(const [idx,d] of path.entries()){
-    for(const role of ['pi','ptc']){
-      const n=records[idx].filter(e=>e.step===role+'-dispatched').length
-      const u=has(d,role+'-usage.json')?get(d,role+'-usage.json'):null
-      if(n>1||n!==Number(!!u)||(u&&!count(u.tokens)))unknown=true
-      if(u&&count(u.tokens))usage[role]+=u.tokens
-    }
-  }
   let cap=result?.usage?.softTarget??(has(current,'contract.json')?get(current,'contract.json').budget:c.budget)
   // Old tickets quoted a remaining allowance after earlier turns. Never infer that offset from a model.
   const offset=inside(runtime,'workspace/revisions/'+run+'-budget.json')
@@ -72,14 +86,14 @@ export function inspect(ref,origin) {
       entry.total===cap+entry.previouslySpent&&entry.total<=100000,'Invalid budget evidence')
     cap=entry.total
   }
-  usage.total=unknown?null:usage.root+usage.pi+usage.ptc
-  usage.cap=cap
-  usage.remaining=unknown||!count(cap)?null:cap-usage.total
-  const proof=!!result&&path.every(validProof)
+  const usage=bill(path,records,origin,cap)
+  const unknown=usage.total===null
+  const invalid=path.map(proofIssue).find(Boolean)
+  const proof=!!result&&!invalid
   const ticket=all.find(e=>e.step==='ticket')?.ticket
   const phase=result?.phase??last?.phase??last?.step??'unknown'
   const status=(!result||!proof||unknown)?'UNCONFIRMED':result.status
-  const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,detail:result?.detail,usage,
+  const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,detail:invalid?'Missing or changed evidence: '+invalid:result?.detail,usage,
     proof,dir:current,ticket,digest:result?.digest,merged:false,ptcSent:all.some(e=>e.step==='ptc-dispatched')}
   return {state,c,result,path,all}
 }
@@ -87,8 +101,7 @@ export function statusText(ref,origin,active=false){
   const {state:s}=inspect(ref,origin),u=s.usage
   const rows=[s.project+' / '+s.slug+' · '+s.run+' · 续验 '+s.attempt,
     (active&&s.status==='UNCONFIRMED'?'运行中':s.status)+' / '+s.phase+(s.detail?' · '+s.detail:''),
-    'DSH '+(u.root??'未知')+'（含缓存读取 '+(u.cached??'未知')+'） · Pi '+u.pi+' · PTC '+u.ptc,
-    '累计 '+(u.total??'待对账')+' / '+(u.cap??'未知')+' Token · 余量 '+(u.remaining??'未知')+' · 费用另计',
+    ...usageRows(u),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
     s.digest?'SHA-256 '+s.digest:'无已确认补丁',
     s.proof?'证据摘要一致，未合并。':'结案或证据未确认，禁止重复派发。']
@@ -146,7 +159,7 @@ export async function prepare(ref,origin,signal){
   clean(r.note)
   const accountCap=s.usage.cap
   const a={project:c.project,slug:c.slug,goal:c.goal,title:c.title,regression:c.regression,
-    context:r.context??c.context,files:[...c.files,...(r.additionalFiles??[])],budget:accountCap}
+    requiredArtifacts:c.requiredArtifacts,redTest:c.redTest,redAssertion:c.redAssertion,context:r.context??c.context,files:[...c.files,...(r.additionalFiles??[])],budget:accountCap}
   const test=validate(a)
   check(test===c.test&&s.usage.total!==null&&origin.tokens>=c.origin.tokens&&s.usage.total+1500<accountCap,'Insufficient budget or invalid test')
   for(const name of a.context)check([...c.context.map(v=>v.split(':')[0]),...a.files].includes(name.split(':')[0]),'Context outside approved files')
@@ -158,41 +171,29 @@ export async function prepare(ref,origin,signal){
   const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
   const estimatedReserve=Math.ceil((patch.length+context.length+c.goal.length)/3)+2400
   check(s.usage.total+estimatedReserve<=accountCap,'Not enough remaining budget for review')
-  const binding={session:origin.session,run:s.run,attempt,parent:s.digest,ticketHash,base:c.base,
+  const binding={spent:s.usage.total,session:origin.session,run:s.run,attempt,parent:s.digest,ticketHash,base:c.base,
     proofs:path.map(d=>hash(read(inside(d,'hashes.json')))),files:a.files,context:a.context,contextHash:hash(context),
     digest,accountCap,note:r.note,review:'deepseek-account/deepseek-flash, once',regression:a.regression}
   const seal=hash(JSON.stringify(binding))
-  const preview=inside(revisionRoot,basename+'-'+seal.slice(0,16)+'.patch')
-  const details={...binding,seal,preview,spent:s.usage.total}
-  return {a,preview,patch,details,resume:{run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
+  const details={...binding,seal}
+  return {a,patch,details,resume:{run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details}}
 }
 
 export async function resumeCommand(args,origin,signal,ops=local){
-  const {a,preview,patch,details:d,resume}=await prepare(args.ref,origin,signal)
-  const confirm=preview+'.json'
+  const {a,patch,details:d,resume}=await prepare(args.ref,origin,signal)
   if(!args.seal){
-    fs.mkdirSync(inside(runtime,'workspace/revisions'),{recursive:true})
-    if(!fs.existsSync(preview))save(preview,patch)
-    if(!fs.existsSync(confirm))save(confirm,d)
-    check(hash(safeFile(preview))===d.digest&&getPreview(confirm)===d.seal,'Preview changed')
     return [d.run+' 第 '+d.attempt+' 次原票续验，原票不变，不重发 Pi。',d.note,
-      '核对完整差异 '+preview,'补丁 SHA-256 '+d.digest,
+      '核对完整差异（仅本机预览）',patch,'补丁 SHA-256 '+d.digest,
       '实施范围 '+a.files.join(', ')+' 和 '+a.slug+' 新测。',
       '外发本票契约、差异、测试摘要和片段 '+d.context.join(', '),
       '确认后断网 Docker 红绿与回归，通过后向 DeepSeek PTC 发一次评审，费用另计。不合并。',
       '已用 '+d.spent+' / '+d.accountCap+' Token。若同意，亲自发送下一行。未发送即不执行。',
       '/paes-resume '+d.run+' approve '+d.seal].join('\n')
   }
-  check(hex.test(args.seal)&&args.seal===d.seal&&getPreview(confirm)===d.seal&&
-    hash(safeFile(preview))===d.digest,'Unconfirmed or changed preview')
+  check(hex.test(args.seal)&&args.seal===d.seal,'Unconfirmed or changed preview')
   signal.throwIfAborted()
   const result=await deliver(a,()=>{throw Error('Unexpected grant')},signal,origin,ops,resume)
   return statusText(result.run,origin)
-}
-function getPreview(p){
-  const {seal,preview,spent,...bound}=JSON.parse(safeFile(p).toString('utf8'))
-  check(hash(JSON.stringify(bound))===seal,'Approval preview has changed')
-  return seal
 }

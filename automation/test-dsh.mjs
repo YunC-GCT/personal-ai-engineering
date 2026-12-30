@@ -57,7 +57,7 @@ async function launch(mode,prompt){
   if(mode==='root')attach(c,async (a,gate,signal,origin)=>{
     assert.equal(a.project,'demo')
     console.log('Native DSH request',origin)
-    result=await deliver(a,gate,signal,{...origin,simulation:true},{...local,implement:offlinePi,
+    result=await deliver(a,gate,signal,{...origin,simulation:true},{...local,checkLocal:s=>local.checkLocal(s,true),implement:offlinePi,
       review:async packet=>local.parseReview(await launch('ptc',packet))})
     console.log('Fixture',result.run,result.phase,result.status,result.detail,result.usage)
     return result

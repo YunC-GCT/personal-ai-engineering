@@ -1,0 +1,76 @@
+// Only count provider receipts. A DSH projection is the session total, never a delta.
+import fs from 'node:fs'
+import {inside,read} from './projects.mjs'
+
+export const count=n=>Number.isSafeInteger(n)&&n>=0
+const roles={pi:'Pi',ptc:'PTC',codex:'Codex'}
+const label=s=>typeof s==='string'&&/^[\w.-]{1,48}$/.test(s)
+export function bill(path,records,origin,cap){
+  const u={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0,codex:0,cap,
+    missing:[],requests:[],periods:[],fees:{},subscriptionUnits:null}
+  const periods=new Map()
+  let prior=0
+  for(const [i,events] of records.entries()){
+    const dir=path[i], receipts=new Map()
+    for(const event of events){
+      if(event.step==='start'&&count(event.origin?.tokens))prior=Math.max(prior,event.origin.tokens)
+      const role=/^(pi|ptc|codex)-dispatched$/.exec(event.step)?.[1]
+      if(!role)continue
+      const name=event.receipt??role+'-usage.json'
+      if(typeof name!=='string'||!new RegExp('^'+role+'-usage(-[1-9][0-9]*)?\\.json$').test(name)){
+        u.missing.push(role+' invalid receipt')
+        continue
+      }
+      const identity=JSON.stringify(event)
+      if(receipts.has(name)&&receipts.get(name)!==identity)u.missing.push(name+' conflict')
+      receipts.set(name,identity)
+    }
+    for(const name of fs.readdirSync(dir).filter(f=>/^(pi|ptc|codex)-usage(-\d+)?\.json$/.test(f))){
+      if(!receipts.has(name)){
+        u.missing.push(name+' no dispatch')
+        receipts.set(name,null)
+      }
+    }
+    for(const name of receipts.keys()){
+      const role=name.split('-')[0]
+      let data
+      try{data=JSON.parse(read(inside(dir,name)))}catch{u.missing.push(name);continue}
+      const turns=Array.isArray(data?.turns)?data.turns:[data?.tokens]
+      let known=0
+      for(const tokens of turns){
+        u.requests.push({role,tokens:count(tokens)?tokens:null})
+        if(count(tokens))known+=tokens
+      }
+      if(!turns.length||!turns.every(count)||!count(known)||known!==data?.tokens)u.missing.push(name)
+      u[role]+=known
+      const p=data?.period
+      if(label(p?.account)&&label(p.window)&&count(p.remaining))
+        periods.set(p.account+'/'+p.window,{account:p.account,window:p.window,remaining:p.remaining})
+      if(count(data?.subscriptionUnits))u.subscriptionUnits=(u.subscriptionUnits??0)+data.subscriptionUnits
+      const fee=data?.apiFee
+      if(/^[A-Z]{3}$/.test(fee?.currency)&&count(fee.micros))
+        u.fees[fee.currency]=(u.fees[fee.currency]??0)+fee.micros
+    }
+  }
+  if(!count(u.root)||u.root<prior)u.missing.push('DSH session')
+  u.periods=[...periods.values()]
+  u.known=Math.max(count(u.root)?u.root:0,prior)+u.pi+u.ptc+u.codex
+  if(!count(u.known))u.missing.push('overflow')
+  u.total=u.missing.length?null:u.known
+  u.remaining=u.total===null||!count(cap)?null:cap-u.total
+  return u
+}
+
+export function usageRows(u){
+  const fees=Object.entries(u.fees).map(([currency,n])=>n/1e6+' '+currency)
+  const requests=u.requests.map(r=>roles[r.role]+' '+(r.tokens??'未知'))
+  return [
+    'DSH '+(u.root??'未知')+'（含缓存读取 '+(u.cached??'未知')+'） · Pi '+u.pi+' · PTC '+u.ptc+' · Codex '+u.codex,
+    '累计 '+(u.total??'待对账，已知 '+u.known)+' / '+(u.cap??'未知')+' Token · '+
+      (u.remaining<0?'超出 '+(-u.remaining):'余量 '+(u.remaining??'未知')),
+    '单次请求（主会话仅有累计） '+(requests.slice(-20).join('，')||'无已知记录'),
+    ...(u.missing.length?['缺失或冲突 '+u.missing.slice(0,10).join(', ')]:[]),
+    '账户周期余量 '+(u.periods.map(p=>p.account+'/'+p.window+' '+p.remaining).join('，')||'未知'),
+    '订阅用量 '+(u.subscriptionUnits??'未知')+' · API 实付 '+(fees.join('，')||'未知')+'（仅部分记录，未覆盖的账单未知）'
+  ]
+}
