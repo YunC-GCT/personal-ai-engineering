@@ -10,7 +10,7 @@ import {classifyRisk,planRoute,contextualMaterial,routeText} from './routing.mjs
 export {scanTests}
 import {develop} from './development.mjs'
 import {bill,events} from './usage.mjs'
-import {admit,dispatch,budgetPolicy,openDispatch,retryPlan,planHeadroom} from './budget.mjs'
+import {admit,dispatch,budgetPolicy,openDispatch,retryPlan,planHeadroom,costView} from './budget.mjs'
 import {standardOps} from './ops.mjs'
 import * as local from './adapters.mjs'
 
@@ -111,7 +111,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
   let phase='prepare',ticket,digest,review,baseline,approvedTicket,approvedSpec
   let selfTestRounds=resume?.selfTestRounds??0, formalReworks=resume?.formalReworks??0
   const repair=resume?.repair
-  let native=false,formalFailed=false,failure,routing=null,localPlan=null
+  let native=false,formalFailed=false,failure,routing=null,localPlan=null,delivery=null
+  let approvalMode='two-fixed',fixedApprovals=true
   const proofs=new Map()
   const record=(name,data)=>{
     const path=inside(dir,name)
@@ -155,10 +156,11 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       detail='Changed evidence: events.jsonl'
     }
     const result={run,status,phase,detail,dir,ticket,digest,lastCandidate:digest??resume?.parent,
-      usage,review:review?.verdict,origin,merged:false,
+      usage,review:review?.verdict,origin,merged:false,delivered:false,approvalMode,
       evidenceMode:origin.simulation?'offline-fixture':a.project==='demo'?'demo':'project',
       attempt:resume?.attempt??0,parent:resume?.parent,selfTestRounds,formalReworks,failure:failure?.kind,
-      pendingRework:continuing&&['FORMAL_FAILED','REVIEW_RETURNED'].includes(status),...(routing?{routing}: {})}
+      pendingRework:continuing&&['FORMAL_FAILED','REVIEW_RETURNED'].includes(status),
+      ...(routing?{routing}: {}),...(delivery?{delivery}: {})}
     if(ticket && sameTicket()) {
       const updated=continuing?read(ticket):read(ticket).replace('Status: claimed','Status: ready-for-human')
       const note='\n'+new Date().toISOString()+' · '+status+' · '+phase+(resume?' · 续验 '+resume.attempt:'')+
@@ -250,6 +252,18 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     const development=native||fixedDriver
     const policy=resume?.policy??budgetPolicy(a,origin,undefined,{development:native})
     check(!skipPi||!policy.rework,'L1 deterministic edits do not support formal rework; use the Pi route')
+    approvalMode=resume?(resume.approvalMode??'legacy'):(policy.approvalMode??'two-fixed')
+    fixedApprovals=approvalMode!=='legacy'
+    const requireException=async(category,label,detail,declined)=>{
+      if(!fixedApprovals)return
+      phase='exception-approval'
+      try{await ask('例外审批（'+label+'）：'+detail+'\n仅对当前票、当前尝试有效；拒绝或超时保持原权限不变。')}
+      catch(error){
+        if(signal?.aborted)throw error
+        throw Error(declined)
+      }
+      log('exception-granted',{category,attempt:resume?.attempt??0,digest:resume?.parent??null,detail:hash(detail)})
+    }
     if(policy.rework?.reviewProbe)fs.copyFileSync(join(here,'demo/early.py'),join(checks,'early.py'))
     const trusted=snapshotDigest(checks)
     if(resume)check(resume.initial===initial && resume.trusted===trusted && resume.locked===locked &&
@@ -259,7 +273,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     const scope='断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。'
     const toolScope=skipPi?'\nL1 小范围调整使用批准的精确本地编辑,跳过 Pi。':
       native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope+
-      (policy.rework?'\n正式验收证实实现缺陷后可另开隔离 Pi 会话，交回失败用例、必要输出与父摘要。仅改获批实现，冻结测试不变，每个新差异仍须批准。正式返工限制 '+JSON.stringify(policy.rework):'')+
+      (policy.rework?'\n正式验收证实实现缺陷后可另开隔离 Pi 会话，交回失败用例、必要输出与父摘要。仅改获批实现，冻结测试不变。'+
+        (fixedApprovals?'':'每个新差异仍须批准。')+'正式返工限制 '+JSON.stringify(policy.rework):'')+
       (policy.rework?.review?'\n独立评审明确退回时可将问题与父摘要交给 Pi，共用正式返工额度。复验通过后仅对新摘要复审一次，附待核实问题。':'')+
       (policy.codex?'\n相同正式用例返工后仍失败，可向本机 Codex 分析端点 127.0.0.1:'+policy.codex.port+
         ' 发送一次目标断言、scale 函数和最小失败证据。只收建议，由 Pi 修改，扩围须例外审批。':'')+
@@ -281,12 +296,43 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     if(resume?.routing){
       routing=resume.routing
       recordRoute(routing)
-    }else if(!resume){
+    }else if(!resume&&fixedApprovals){
       recordRoute(planRoute({a,classification,policy,budgetPlan:planHeadroom(ledger.usage,piEstimate),
         piInput,piInputDigest:skipPi?null:hash(piInput),material:plannedMaterial,localEditDigest:localPlan?.digest}))
     }
     record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,
-      routing,piInput:skipPi?null:hash(piInput),localEditDigest:localPlan?.digest??null,contract})
+      approvalMode,routing,piInput:skipPi?null:hash(piInput),localEditDigest:localPlan?.digest??null,contract})
+    if(fixedApprovals&&resume){
+      const originalFiles=resume.approvedFiles
+      if(Array.isArray(originalFiles)&&a.files.some(f=>!originalFiles.includes(f)))
+        await requireException('directory','扩大写入目录',
+          '尝试新增写入 '+a.files.filter(f=>!originalFiles.includes(f)).join(', ')+'；原范围保持到单独批准。',
+          'Exception approval declined: directory expansion. Original permissions unchanged.')
+      const originalContext=resume.approvedContext
+      if(Array.isArray(originalContext)&&JSON.stringify(a.context)!==JSON.stringify(originalContext))
+        await requireException('destination','变更外发目的地',
+          '外发源码片段由 '+JSON.stringify(originalContext)+' 改为 '+JSON.stringify(a.context)+'。',
+          'Exception approval declined: outbound destination change. Original permissions unchanged.')
+      const originalPolicy=resume.approvedPolicy
+      if(originalPolicy&&JSON.stringify(costView(policy))!==JSON.stringify(costView(originalPolicy)))
+        await requireException('cost','增加费用或额度',
+          '本地预算费用/储备/周期池发生变化；原额度保持不变直到单独批准。',
+          'Exception approval declined: cost limit change. Original permissions unchanged.')
+      if(resume.approvedBudget!==undefined&&a.budget!==resume.approvedBudget)
+        await requireException('cost','增加费用或额度',
+          '任务预算由 '+resume.approvedBudget+' 改为 '+a.budget+' Token。',
+          'Exception approval declined: cost limit change. Original permissions unchanged.')
+      const originalAcceptance=resume.approvedAcceptance
+      if(originalAcceptance){
+        const current=[a.regression,a.requiredArtifacts??[],a.redTest??null,a.redAssertion??null]
+        const prior=[originalAcceptance.regression,originalAcceptance.requiredArtifacts??[],
+          originalAcceptance.redTest??null,originalAcceptance.redAssertion??null]
+        if(JSON.stringify(current)!==JSON.stringify(prior))
+          await requireException('acceptance','修改验收条件',
+            '验收条件发生变化；拒绝或超时会保留原验收与证据。',
+            'Exception approval declined: acceptance change. Original permissions unchanged.')
+      }
+    }
     if(repair){
       check(!skipPi&&hash(piInput)===resume.approval.piInput,'Rework input changed')
       record('pi-input.txt',piInput)
@@ -307,17 +353,24 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)),native,policy)+toolScope+
         '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract
       await ask('批准本票、立票写入及'+(skipPi?'L1 确定性本地修改（跳过 Pi）':native?'一段有界的 Pi 开发会话':'一次 Pi 实施')+'？\n'+
-        '风险选路 '+routeText(routing)+'\n'+baseScope+
+        (routing?'风险选路 '+routeText(routing)+'\n':'')+baseScope+
         '\n本地预算限制（时间毫秒，金额为 CNY 百万分之一，周期池按 Token，输入输出为软估计，可能超出） '+JSON.stringify(policy)+
         '\n写入 '+ticketLocation(a)+'。已知主会话累计 '+usage.root+' Token，尚不含后续回复。'+
         (skipPi?'\n本地确定性修改 '+join(dir,'local-edits.json')+'\n补丁 SHA-256 '+localPlan.digest+
           '\n'+localPlan.patch.slice(0,1100)+(localPlan.patch.length>1100?'\n…完整差异见本地本次审批材料':''):
           '\n审批前请核对外发原文 '+join(dir,'pi-input.txt')+'\n输入 SHA-256 '+hash(piInput))+
-        '\n另需确认补丁才可执行测试和外发评审。')
+        (fixedApprovals?'':'\n另需确认补丁才可执行测试和外发评审。'))
       if(extendWrite.length){
-        phase='scope-approval'
-        await ask('例外审批：仅增加写入 '+extendWrite[0]+'。其余范围与禁止项保持不变。\n'+contract+'\n'+
-          (skipPi?'本地确定性修改摘要 '+localPlan.digest:'输入 SHA-256 '+hash(piInput)))
+        if(fixedApprovals){
+          await requireException('directory','扩目录',
+            '仅增加写入 '+extendWrite[0]+'。其余范围与禁止项保持不变。\n'+contract+'\n'+
+            (skipPi?'本地确定性修改摘要 '+localPlan.digest:'输入 SHA-256 '+hash(piInput)),
+            'Exception approval declined: directory expansion. Original permissions unchanged.')
+        }else{
+          phase='scope-approval'
+          await ask('例外审批：仅增加写入 '+extendWrite[0]+'。其余范围与禁止项保持不变。\n'+contract+'\n'+
+            (skipPi?'本地确定性修改摘要 '+localPlan.digest:'输入 SHA-256 '+hash(piInput)))
+        }
       }
       await local.checkDrift(a,baseline,test,signal)
       if(skipPi)check(read(join(dir,'local-edits.json'))&&hash(localPlan.patch)===localPlan.digest,'Changed approved local edits')
@@ -495,8 +548,18 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       check(!previous.protectedDigest||previous.protectedDigest===protectedDigest,'Protected tests changed')
       check(!previous.failed.has(proposedDigest),'Duplicate candidate. No progress. No further dispatch.')
     }
-    const excerptForAnalysis=await local.checkImports(baseline.manifest,prior,out,signal,
+    const importCheck=await local.checkImports(baseline.manifest,prior,out,signal,
       policy.codex&&formalReworks?'scale.py':undefined)
+    if(importCheck.pending.length){
+      const pendingText='Pending approval for dependency: '+clean(importCheck.pending.join(', '))
+      if(!fixedApprovals)throw Error(pendingText)
+      await requireException('dependency','引入新依赖',
+        '候选引入 '+clean(importCheck.pending.join(', '))+'；仅本票当前候选有效，不自动安装依赖。\n候选 SHA-256 '+proposedDigest,
+        pendingText)
+      await local.checkDrift(a,baseline,test,signal)
+      verifyInputs(initial)
+    }
+    const excerptForAnalysis=importCheck.source
     await local.patchCheck(code,patch,signal)
     verifyInputs(initial)
     digest=proposedDigest
@@ -507,11 +570,13 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     else check(!localPlan||digest===localPlan.digest,'Local edit candidate changed')
     phase='review-budget'
     if(!resume?.ptcSettled)admit(ledger,'ptc',estimate(patch+ptcMaterial+contract,policy.ptc.estimateOutput))
-    phase='code-approval'
-    if(!resume||resume.unsent&&policy.rework)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
-      '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
-      '\n外发范围为上述已批契约和片段、此补丁、测试 ID 与结果摘要。已知用量 '+ledger.usage().known+' / '+a.budget+
-      '，费用另计。禁止合并。\n'+patch.slice(0,1100)+(patch.length>1100?'\n…完整差异见本地文件':''))
+    if(!fixedApprovals){
+      phase='code-approval'
+      if(!resume||resume.unsent&&policy.rework)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
+        '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
+        '\n外发范围为上述已批契约和片段、此补丁、测试 ID 与结果摘要。已知用量 '+ledger.usage().known+' / '+a.budget+
+        '，费用另计。禁止合并。\n'+patch.slice(0,1100)+(patch.length>1100?'\n…完整差异见本地文件':''))
+    }
     const guard=async expected=>{
       await local.checkDrift(a,baseline,test,signal)
       verifyInputs(expected)
@@ -552,7 +617,11 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       const basis=basisDigest(dir),attempt=paths.length
       const binding={run,attempt,version,session,parent:digest,basis,contextHash:hash(material),piInput:hash(prompt),rework:true}
       return deliver(a,gate,signal,origin,ops,{run,attempt,dir:inside(paths[0],'resume-'+attempt),history:paths,
-        ticket,ticketHash:saved.ticketHash,specHash:approvedSpec,policy,source:dir,basis,base:baseline.base,initial,trusted,locked,
+        ticket,ticketHash:saved.ticketHash,specHash:approvedSpec,policy,approvalMode,
+        approvedPolicy:policy,approvedBudget:a.budget,approvedContext:a.context,approvedFiles:[...a.files],
+        approvedAcceptance:{regression:a.regression,requiredArtifacts:a.requiredArtifacts??[],
+          redTest:a.redTest,redAssertion:a.redAssertion},
+        source:dir,basis,base:baseline.base,initial,trusted,locked,
         baseline:summary.baseline,baselineLog:read(inside(dir,'baseline.log')),approval:{...binding,seal:hash(JSON.stringify(binding))},
         original:{version,contract},routing,native:true,unsent:true,repair:out,piInput:prompt,parent:digest,spent:usage,
         selfTestRounds,formalReworks})
@@ -662,8 +731,105 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     }
     if(review.verdict!=='approve'||review.findings.length)
       return finish('REVIEW_BLOCKED','Review needs attention. See review.json')
-    phase='human-delivery'
-    return finish('WAIT_FINAL_APPROVAL','Tests and PTC passed. No source repository changes or merge.')
+    if(!fixedApprovals||typeof ops.deliver!=='function'){
+      phase='human-delivery'
+      return finish('WAIT_FINAL_APPROVAL','Tests and PTC passed. No source repository changes or merge.')
+    }
+    phase='final-approval'
+    let repo
+    try{repo=await (ops.repoInfo??local.repoInfo)(a.project,signal)}
+    catch(error){
+      if(signal?.aborted)throw error
+      return finish('BLOCKED','Repository binding unavailable before final approval.')
+    }
+    check(repo&&typeof repo.root==='string'&&typeof repo.branch==='string','Repository binding unavailable')
+    const finalUsage=ledger.usage()
+    const tree={version:1,run,ticket,approvalMode,
+      repository:{project:a.project,root:repo.root,branch:repo.branch,base:baseline.base,snapshot:initial,head:repo.head??baseline.base},
+      candidate:{digest,patch,files:[...out.keys()],test,protectedTests:protectedDigest},
+      evidence:{verification:proofs.get('verification.json'),review:proofs.get('review.json'),verdict:review.verdict,
+        coverage:review.coverage,limitations:review.limitations,summary,rules,greenDigest},
+      usage:{root:finalUsage.root,pi:finalUsage.pi,ptc:finalUsage.ptc,codex:finalUsage.codex,known:finalUsage.known,
+        total:finalUsage.total,cap:a.budget,selfTestRounds,formalReworks},
+      operation:{type:'create-local-commit',project:a.project,branch:repo.branch,base:baseline.base,
+        files:[...out.keys()],push:false,write:false}}
+    const deliverySeal=hash(JSON.stringify(tree))
+    const deliveryRequest={...tree,seal:deliverySeal}
+    const finalReason=[
+      '最终交付审批：仅记录一份本地交付请求，不写业务仓库、不合并、不推送。',
+      '仓库 '+repo.root+' ('+a.project+')',
+      '分支 '+repo.branch,
+      '基线 '+baseline.base+' / 快照 '+initial,
+      '候选 SHA-256 '+digest,
+      '实际差异文件 '+[...out.keys()].join(', ')+'：',
+      patch,
+      '验证证据 verification.json SHA-256 '+proofs.get('verification.json'),
+      '评审证据 review.json SHA-256 '+proofs.get('review.json')+' · 结论 '+review.verdict+' · 覆盖 '+review.coverage+' · 局限 '+review.limitations,
+      '测试证据 '+JSON.stringify(summary),
+      '用量 累计 '+(finalUsage.total??'待对账')+' / '+a.budget+' Token · Pi '+finalUsage.pi+' · PTC '+finalUsage.ptc+
+        ' · Codex '+finalUsage.codex+' · 自测 '+selfTestRounds+' 轮 · 正式返工 '+formalReworks+' 次',
+      '本地操作 '+JSON.stringify(tree.operation),
+      '确认摘要 '+deliverySeal+'（拒绝、超时、旧摘要、基线/证据变化或重复确认均不交付）'
+    ].join('\n')
+    try{await ask(finalReason)}
+    catch(error){
+      if(signal?.aborted)throw error
+      const message=String(error.message??'unknown')
+      const raw=gate?.outcome
+      const outcome=raw&&raw!=='allowed-once'?raw:
+        /expired/i.test(message)?'expired':/declined|unavailable/i.test(message)?'declined':'invalid'
+      const detail='Final delivery approval '+outcome+'; no delivery request.'+
+        (/changed/i.test(message)?' '+message:'')
+      try{log('delivery-refused',{outcome,reason:message.slice(0,180)})}catch{}
+      return finish('BLOCKED',detail)
+    }
+    try{
+      await local.checkDrift(a,baseline,test,signal)
+      signal?.throwIfAborted()
+      check(sameTicket(),'Ticket changed')
+      verifyInputs(greenDigest)
+      const after=await (ops.repoInfo??local.repoInfo)(a.project,signal)
+      check(after&&after.root===repo.root&&after.branch===repo.branch&&
+        (after.head??baseline.base)===(repo.head??baseline.base),'Repository or branch changed after approval')
+      check(proofs.get('verification.json')===tree.evidence.verification&&proofs.get('review.json')===tree.evidence.review,
+        'Evidence changed after approval')
+    }catch(error){
+      if(signal?.aborted)throw error
+      const message=String(error.message??'Unknown').slice(0,180)
+      const safe=/^[a-zA-Z0-9 ,.:;_()/-]+$/.test(message)?message:'Local evidence changed'
+      try{log('delivery-invalidated',{reason:safe})}catch{}
+      return finish('BLOCKED','Final approval invalid: '+safe+'. No delivery request.')
+    }
+    const requestDigest=hash(JSON.stringify(deliveryRequest,null,2)+'\n')
+    const claimPath=inside(dir,'delivery-claim.json')
+    try{
+      save(claimPath,{seal:deliverySeal,requestDigest,digest,attempt:resume?.attempt??0})
+    }catch(error){
+      if(error?.code==='EEXIST'){
+        try{log('delivery-invalidated',{reason:'Duplicate delivery confirmation'})}catch{}
+        return finish('BLOCKED','Duplicate delivery confirmation; no new delivery request.')
+      }
+      throw error
+    }
+    proofs.set('delivery-claim.json',hash(fs.readFileSync(claimPath)))
+    check(record('delivery-request.json',deliveryRequest)===requestDigest,'Delivery request changed before recording')
+    phase='delivery'
+    let response
+    try{response=await ops.deliver(structuredClone(deliveryRequest))}
+    catch(error){
+      if(signal?.aborted)throw error
+      try{log('delivery-failed',{reason:String(error?.message??'unknown').slice(0,120)})}catch{}
+      return finish('BLOCKED','Delivery request failed or result unknown. Do not retry.')
+    }
+    let recorded={}
+    try{recorded=response&&typeof response==='object'?JSON.parse(JSON.stringify(response)):{value:String(response)}}
+    catch{recorded={unserializable:true}}
+    const responseEvidence=record('delivery.json',{mode:'stub',stub:true,delivered:false,seal:deliverySeal,
+      requestDigest,response:recorded})
+    delivery={mode:'stub',stub:true,requested:true,delivered:false,seal:deliverySeal,
+      requestDigest,responseDigest:responseEvidence}
+    try{log('delivery-requested',{seal:deliverySeal,digest,stub:true,delivered:false})}catch{}
+    return finish('DELIVERY_REQUESTED','Delivery stub recorded one matching request; no repository changes; not delivered.')
   } catch(e) {
     if(signal?.aborted){
       // A user stop persists: no result, no hashes, no automatic continuation.

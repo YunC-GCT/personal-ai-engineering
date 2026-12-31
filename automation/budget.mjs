@@ -23,10 +23,16 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
   const supplied=fs.existsSync(file)
   if(!supplied&&approved)return approved
   const config=supplied?JSON.parse(read(file)):{}
-  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc','rework','codex'])
+  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc','rework','codex','approvalMode'])
   if(supplied)check(config.session===origin.session&&count(config.until),'Unbound budget snapshot')
   const policy={reserve:reviewReserve,funds:0,pools:{},windows:{},...config}
   delete policy.session
+  check(config.approvalMode===undefined||['legacy','two-fixed'].includes(config.approvalMode),'Invalid approval mode')
+  if(approved){
+    check(config.approvalMode===undefined||config.approvalMode===approved.approvalMode,'Approval mode cannot change')
+    if(approved.approvalMode===undefined)delete policy.approvalMode
+    else policy.approvalMode=approved.approvalMode
+  }else policy.approvalMode=config.approvalMode??'two-fixed'
   if(config.rework!==undefined){
     keys(config.rework,['max','stalled','until','reviewProbe'])
     const {max,stalled=2,until=config.until,reviewProbe}=config.rework
@@ -117,6 +123,13 @@ export function admit({usage,policy},role,estimate) {
   }
   check(funds<=policy.funds,'API funds limit. Seek approval.')
   return reservation
+}
+
+export function costView(policy){
+  const role=name=>policy?.[name]===undefined?undefined:{...policy[name]}
+  return {until:policy?.until,funds:policy?.funds,reserve:policy?.reserve,
+    pools:{...(policy?.pools??{})},windows:{...(policy?.windows??{})},
+    pi:role('pi'),ptc:role('ptc'),codex:role('codex')}
 }
 
 export function settlementIssue(u,policy){

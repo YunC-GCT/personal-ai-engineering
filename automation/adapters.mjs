@@ -96,6 +96,18 @@ export async function snapshot(project,dir,signal) {
   }
   return {base,manifest}
 }
+export async function repoInfo(project,signal) {
+  const root=rootFor(project)
+  const branch=(await gitRead(root,['rev-parse','--abbrev-ref','HEAD'],signal)).trim()
+  const head=(await gitRead(root,['rev-parse','HEAD'],signal)).trim()
+  check(branch!=='HEAD'&&/^[^\r\n]+$/.test(branch)&&/^[a-f0-9]{40,64}$/.test(head),'Invalid repository binding')
+  return {project,root,branch,head}
+}
+// Delivery stub for ticket #13: records one request but never writes the repository.
+export function deliveryStub(request) {
+  return {stub:true,recorded:true,delivered:false,repositoryWrites:0,
+    seal:request?.seal,digest:request?.candidate?.digest}
+}
 export async function checkDrift(a,baseline,test,signal) {
   const root=rootFor(a.project)
   if(a.project==='sit') check((await gitRead(root,['rev-parse','HEAD'],signal)).trim()===baseline.base,'Baseline changed')
@@ -186,8 +198,7 @@ export async function checkImports(manifest,prior,out,signal,excerpt){
   check(result.code===0,'Cannot confirm candidate dependencies or Python syntax')
   const {pending,excerpt:source}=jsonOnly(result.out)
   check(Array.isArray(pending),'Invalid dependency report')
-  if(pending.length)throw Error('Pending approval for dependency: '+clean(pending.join(', ')))
-  return source
+  return {pending,source}
 }
 
 // The approved local endpoint accepts data only. No credentials, redirects, tools or HTTP retries.

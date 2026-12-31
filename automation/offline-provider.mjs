@@ -15,7 +15,7 @@ export function apply(ctx){
   const analysis=process.env.PAES_TEST_SCENARIO==='analysis'
   const rework=review||analysis||process.env.PAES_TEST_SCENARIO==='rework'
   if(review)task.goal='Fix zero scaling. Add report(value, factor): include mode=scale for success and early failure (None input).'
-  const expectedApprovals=analysis?4:rework?3:2
+  const expectedApprovals=2
   let n=0,approvals=0,scope=false,agent
   // Headless has no Web command bar. Exercise its registered handlers with the actual root session and IPC.
   const handlers=new Map()
@@ -28,12 +28,19 @@ export function apply(ctx){
       scope=true
       return 'allowed-once'
     }
-    if(!scope||req.toolName!=='paes_delivery'||req.callId!=='fixture-call')return 'rejected'
-    if(++approvals===1 && req.reason.includes('demo / '+task.slug)&&
-      req.reason.includes('风险选路 L2')&&req.reason.includes('openai-codex')&&req.reason.includes('deepseek-account'))return 'allowed-once'
-    const digest=req.reason.match(/SHA-256 ([a-f0-9]{64})\n/)?.[1]
-    if(approvals>=2&&approvals<=expectedApprovals&&digest&&req.reason.includes('tests/test_'+task.slug.replace('-','_')+'.py')){
-      process.stderr.write('FIXTURE PATCH '+digest+'\n')
+    if(!scope||req.toolName!=='paes_delivery'||req.callId!=='fixture-call'||approvals>=expectedApprovals)return 'rejected'
+    if(approvals===0 && req.reason.includes('demo / '+task.slug)&&
+      req.reason.includes('风险选路 L2')&&req.reason.includes('openai-codex')&&req.reason.includes('deepseek-account')){
+      approvals++
+      return 'allowed-once'
+    }
+    const digest=req.reason.match(/候选 SHA-256 ([a-f0-9]{64})/)?.[1]
+    if(approvals===1&&req.reason.includes('最终交付审批')&&req.reason.includes('仓库')&&
+      req.reason.includes('分支')&&req.reason.includes('基线')&&digest&&
+      req.reason.includes('验证证据')&&req.reason.includes('评审证据')&&
+      req.reason.includes('局限')&&req.reason.includes('用量')&&req.reason.includes('本地操作')){
+      approvals++
+      process.stderr.write('FIXTURE FINAL '+digest+'\n')
       return 'allowed-once'
     }
     return 'rejected'
@@ -70,10 +77,11 @@ export function apply(ctx){
             status.text.includes('pi=openai-codex')&&status.text.includes('ptc=deepseek-account')&&
             status.text.includes(`累计 ${total} / 30000`)&&
             status.text.includes(`在途 0 · 必要储备 0 · 新工作可用 ${30000-total}`)&&
-            status.text.includes(`开发自测 ${analysis?3:2} 轮 · 正式返工 ${analysis?2:rework?1:0} 次`)&&status.text.includes('WAIT_FINAL_APPROVAL')&&
-            (await query()).text===status.text,'Read-only command failed')
+            status.text.includes(`开发自测 ${analysis?3:2} 轮 · 正式返工 ${analysis?2:rework?1:0} 次`)&&
+            status.text.includes('DELIVERY_REQUESTED')&&status.text.includes('交付请求已由替身记录')&&
+            status.text.includes('未交付')&&(await query()).text===status.text,'Read-only command failed')
           process.stderr.write('FIXTURE STATUS '+total+'\n')
-          text=content.includes('WAIT_FINAL_APPROVAL') && approvals===expectedApprovals?'fixture-ok':'fixture-failed'
+          text=content.includes('DELIVERY_REQUESTED') && approvals===expectedApprovals?'fixture-ok':'fixture-failed'
         }
         yield {type:'block-start',index:0,blockType:'text'}
         yield {type:'text-delta',index:0,text}

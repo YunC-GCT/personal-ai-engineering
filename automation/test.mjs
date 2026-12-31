@@ -14,6 +14,13 @@ import {inspect,statusText,prepare,resumeCommand} from './recovery.mjs'
 
 const origin={session:'isolated-offline-test',tokens:0,simulation:true}
 const run=(a,approve,ops)=>deliver(a,approve,new AbortController().signal,origin,ops)
+function legacy(a){
+  const dir=join(runtime,'workspace/limits')
+  fs.mkdirSync(dir,{recursive:true})
+  fs.writeFileSync(join(dir,a.project+'-'+a.slug+'.json'),
+    JSON.stringify({session:origin.session,until:Date.now()+120000,approvalMode:'legacy'}),{flag:'wx'})
+  return a
+}
 test('reject traversal, credentials, control files, missing review coverage and malformed output',()=>{
   for(const name of ['../main.py','C:/a','\\\\device','con.py','core/file:ads','a/./test'])assert.throws(()=>inside(rootFor('demo'),name))
   assert.throws(()=>clean('Bearer example-string-012345679'))
@@ -32,7 +39,7 @@ test('declining the contract forbids even a ticket or paid work',async()=>{
   assert(!fs.existsSync(join(rootFor('demo'),'.scratch',a.slug)))
 })
 test('refusal after Pi stops before running code, no duplicate ticket',async()=>{
-  const a=demo()
+  const a=legacy(demo())
   let gates=0
   const r=await run(a,async()=>++gates===1,{checkLocal:async()=>({mock:true}),implement:fakePi,
     verify:async()=>({code:0,out:'test_a (Test.test_a) ... ok\nRan 1 test in 0.0001s\nOK',err:''})})
@@ -82,7 +89,7 @@ const mockOps=()=>({
 test('evidence index prints only the latest verified manifest and never falls back to an older attempt',async t=>{
   const cli=(...ids)=>local.exec(process.execPath,['evidence.mjs',...ids])
   const root=await run({...demo(),intent:'discuss'},async()=>assert.fail('unexpected approval'),{})
-  const a=demo()
+  const a=legacy(demo())
   let approvals=0
   const first=await run(a,async()=>++approvals===1,mockOps())
   const signal=new AbortController().signal
@@ -134,7 +141,7 @@ test('missing usage, budget exhaustion, edited evidence, stale or rejected PTC a
     return {...r,text:r.text.replace(/[0-9a-f]{64}/,'old')}
   }})
   assert.equal(stale.status,'BLOCKED');assert.match(stale.detail,/Unbound/)
-  const a=demo()
+  const a=legacy(demo())
   let count=0
   const changed=await run(a,async reason=>{
     if(++count===2)fs.appendFileSync(reason.split('\n')[1].replace('先检查补丁 ',''),'drift')
@@ -155,7 +162,7 @@ test('offline adapters + real Docker red green regression probe', {skip:!process
   const a=demo()
   const r=await run(a,async()=>{approvals++;return true},{...local,checkLocal:s=>local.checkLocal(s,true),implement:fakePi,review:fakeReview})
   console.log(JSON.stringify(r))
-  assert.equal(r.status,'WAIT_FINAL_APPROVAL');assert.equal(approvals,2)
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL');assert.equal(approvals,1)
   const proof=JSON.parse(read(join(r.dir,'verification.json')))
   assert.equal(proof.digest,r.digest);assert.equal(proof.summary.red.exit,1);assert.equal(proof.summary.green.exit,0)
   assert(read(r.ticket).includes('WAIT_FINAL_APPROVAL'))
@@ -267,7 +274,7 @@ test('contract blocks changes to authority at dispatch and accepts a separate na
   const prompts=[]
   const ok=await run(b,async reason=>{prompts.push(reason);return true},ops)
   assert.equal(ok.status,'WAIT_FINAL_APPROVAL',ok.detail)
-  assert.equal(prompts.length,3)
+  assert.equal(prompts.length,2)
   assert.match(prompts[1],/例外审批.*offset\.py/)
   assert.match(sent[0],/允许修改 scale\.py, offset\.py/)
   assert.match(sent[0],/def offset/)
@@ -457,6 +464,7 @@ test('real Docker checks mandatory files before exit and ignores undeclared deve
 
 test('frozen scope rejects weakened or deleted regression, undeclared input, missing logs and stale review',async()=>{
   const ops=mockOps()
+  const legacyTask=()=>legacy(demo())
   for(const [label,modify,expected] of [
     ['deleted',d=>fs.unlinkSync(join(d,'code/tests/test_scale.py')),/Snapshot/],
     ['weakened',d=>fs.writeFileSync(join(d,'code/tests/test_scale.py'),'# removed assertions'),/Snapshot/],
@@ -465,7 +473,7 @@ test('frozen scope rejects weakened or deleted regression, undeclared input, mis
     ['changed patch',d=>fs.appendFileSync(join(d,'candidate.patch'),'drift'),/candidate.patch/]
   ]){
     let dir,review=0
-    const r=await run(demo(),async reason=>{
+    const r=await run(legacyTask(),async reason=>{
       if(reason.includes('先检查补丁'))modify(dir)
       return true
     },{...ops,verify:(d,args)=>{dir=d;return ops.verify(d,args)},review:async()=>{review++}})
@@ -474,7 +482,7 @@ test('frozen scope rejects weakened or deleted regression, undeclared input, mis
     assert.equal(review,0)
     assert(!fs.existsSync(join(r.dir,'red.log')))
   }
-  const r=await run(demo(),async()=>true,ops)
+  const r=await run(legacyTask(),async()=>true,ops)
   assert.equal(inspect(r.run,origin).state.status,'WAIT_FINAL_APPROVAL')
   fs.appendFileSync(join(r.dir,'code/scale.py'),'# stale')
   assert.equal(inspect(r.run,origin).state.status,'UNCONFIRMED')
@@ -565,13 +573,19 @@ test('recovery-gate: duplicate PTC receipts across attempts count once, missing 
 
 test('new dependency in approved code stops before candidate tests or outbound review',async()=>{
   const ops=mockOps()
-  const r=await run(demo(),async()=>true,{...ops,implement:async p=>{
+  let gateCalls=0
+  const r=await run(demo(),async reason=>{
+    gateCalls++
+    if(reason.includes('例外审批（引入新依赖）'))return false
+    return true
+  },{...ops,implement:async p=>{
     const reply=await fakePi(p)
     const body=JSON.parse(reply.text)
     body.edits[0].after='import decimal, unapproved_vendor as vendor\n    return value * factor'
     reply.text=JSON.stringify(body)
     return reply
   }})
+  assert.equal(gateCalls,2)
   assert.equal(r.status,'BLOCKED')
   assert.match(r.detail,/Pending approval.*unapproved_vendor/)
   assert(!fs.existsSync(join(r.dir,'red.log')))
@@ -879,6 +893,518 @@ test('routing-gate: upstream markers are excluded, redundant excerpts trimmed, a
   console.log('ROUTE materials',r.run,rn.run,rt.run,blocked.run,adjusted.run,denied.run,rs.run,blockedShared.run)
   for(const k of ['PAES_UPSTREAM_MARKER','PAES_OTHER_PROJECT'])delete process.env[k]
 })
+
+function fixedOps(overrides={}){
+  const deliveries=[]
+  const ops={...mockOps(),
+    repoInfo:async project=>({project,root:rootFor('demo'),branch:'fixture-branch',head:'a'.repeat(40)}),
+    deliver:async request=>{deliveries.push(structuredClone(request));
+      return {stub:true,delivered:true,repositoryWrites:0}},
+    ...overrides}
+  return {ops,deliveries}
+}
+
+test('approval-gate: normal change has only opening and final approvals, with one bound stub request',async()=>{
+  const a=demo(),{ops,deliveries}=fixedOps(),reasons=[]
+  const ticketDir=join(rootFor('demo'),'.scratch',a.slug)
+  const r=await run(a,async reason=>{
+    reasons.push(reason)
+    if(reasons.length===1)assert(!fs.existsSync(ticketDir),'No ticket before first approval')
+    else assert(fs.existsSync(ticketDir),'Ticket exists after opening approval')
+    return true
+  },ops)
+  assert.equal(r.status,'DELIVERY_REQUESTED',r.detail)
+  assert.equal(reasons.length,2)
+  assert.match(reasons[0],/批准本票/)
+  assert(!reasons[0].includes('最终交付审批'))
+  assert.match(reasons[1],/最终交付审批/)
+  assert.equal(deliveries.length,1)
+  const req=deliveries[0],{seal,...core}=req
+  assert.equal(hash(JSON.stringify(core)),seal)
+  assert.equal(req.candidate.digest,r.digest)
+  assert.equal(req.candidate.patch,read(join(r.dir,'candidate.patch')))
+  assert.equal(req.repository.branch,'fixture-branch')
+  assert.equal(req.repository.base,'PAES DEMO')
+  assert.equal(req.evidence.verification,hash(read(join(r.dir,'verification.json'))))
+  assert.equal(req.evidence.review,hash(read(join(r.dir,'review.json'))))
+  assert.equal(req.evidence.limitations,'No external model called')
+  assert.equal(req.usage.total,357)
+  assert.equal(req.operation.type,'create-local-commit')
+  assert.equal(req.operation.push,false)
+  for(const field of ['仓库','分支 fixture-branch','基线 PAES DEMO','候选 SHA-256 '+r.digest,'实际差异',
+    '验证证据 verification.json SHA-256','评审证据 review.json SHA-256','局限','用量 累计','本地操作','create-local-commit'])
+    assert(reasons[1].includes(field),field)
+  assert.equal(r.delivered,false)
+  assert.equal(r.merged,false)
+  assert.equal(r.delivery.stub,true)
+  assert.equal(r.delivery.delivered,false)
+  const st=inspect(r.run,origin).state
+  assert.equal(st.status,'DELIVERY_REQUESTED')
+  assert.equal(st.kind,'待交付')
+  assert.equal(st.proof,true)
+  assert.equal(st.delivery.delivered,false)
+  const status=statusText(r.run,origin)
+  assert.match(status,/交付请求已由替身记录/)
+  assert.match(status,/未写仓、未合并、未交付/)
+  assert(!status.includes('已交付'))
+  const events=inspect(r.run,origin).all
+  assert.equal(events.filter(e=>e.step==='ticket').length,1)
+  assert.equal(events.filter(e=>e.step==='decision'&&e.phase==='contract').length,1)
+  assert.equal(events.filter(e=>e.step==='decision'&&e.phase==='final-approval').length,1)
+  assert(!events.some(e=>e.step==='waiting-approval'&&e.phase==='code-approval'))
+  assert(fs.existsSync(join(r.dir,'delivery-request.json')))
+  assert(fs.existsSync(join(r.dir,'delivery-claim.json')))
+  const evidence=JSON.parse(read(join(r.dir,'delivery.json')))
+  assert.equal(evidence.stub,true)
+  assert.equal(evidence.delivered,false)
+  await assert.rejects(run(a,async()=>true,ops),/already exists/)
+  assert.equal(deliveries.length,1)
+  console.log('APPROVAL normal',r.run)
+})
+
+test('approval-gate: rejected, expired, forged, changed and drifted final approvals never call delivery',async()=>{
+  const ids=[]
+  for(const [outcome,re] of [['rejected',/rejected/],['expired',/expired/]]){
+    const {ops,deliveries}=fixedOps()
+    let calls=0
+    const gate=async()=>{
+      if(++calls===1)return true
+      gate.outcome=outcome
+      return false
+    }
+    const r=await run(demo(),gate,ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,re)
+    assert.equal(deliveries.length,0)
+    assert.equal(r.delivery,undefined)
+    assert.equal(r.delivered,false)
+    assert(!fs.existsSync(join(r.dir,'delivery-request.json')))
+    assert(!fs.existsSync(join(r.dir,'delivery-claim.json')))
+    assert(!fs.existsSync(join(r.dir,'delivery.json')))
+    assert.equal(inspect(r.run,origin).state.proof,true)
+    assert.match(statusText(r.run,origin),/Final delivery approval/)
+    ids.push(r.run)
+  }
+  {
+    const {ops,deliveries}=fixedOps()
+    await assert.rejects(run({...demo(),approved:true},async()=>assert.fail('gate'),ops),/unsupported change/)
+    assert.equal(deliveries.length,0)
+  }
+  {
+    const a=demo(),{ops,deliveries}=fixedOps()
+    let calls=0
+    const gate=Object.assign(async()=>{
+      if(++calls===2)a.title='changed-during-final-approval'
+      return true
+    },{outcome:'allowed-once'})
+    const r=await run(a,gate,ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,/Final delivery approval invalid/)
+    assert.match(r.detail,/changed field: title/)
+    assert(!r.detail.includes('allowed-once'))
+    assert.equal(deliveries.length,0)
+  }
+  {
+    let dir
+    const base=mockOps()
+    const {ops,deliveries}=fixedOps({verify:async(d,args)=>{dir=d;return base.verify(d,args)}})
+    let calls=0
+    const r=await run(demo(),async()=>{
+      if(++calls===2)fs.appendFileSync(join(dir,'green.log'),'drift')
+      return true
+    },ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,/Final approval invalid: Changed evidence: green\.log/)
+    assert.equal(deliveries.length,0)
+    ids.push(r.run)
+  }
+  {
+    let dir
+    const base=mockOps()
+    const {ops,deliveries}=fixedOps({verify:async(d,args)=>{dir=d;return base.verify(d,args)}})
+    let calls=0
+    const r=await run(demo(),async()=>{
+      if(++calls===2)fs.appendFileSync(join(dir,'candidate.patch'),'drift')
+      return true
+    },ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,/Final approval invalid: Changed evidence: candidate\.patch/)
+    assert.equal(deliveries.length,0)
+  }
+  {
+    let branch='fixture-branch'
+    const {ops,deliveries}=fixedOps({repoInfo:async project=>({project,root:rootFor('demo'),branch,head:'a'.repeat(40)})})
+    let calls=0
+    const r=await run(demo(),async()=>{
+      if(++calls===2)branch='other-branch'
+      return true
+    },ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,/Repository or branch changed/)
+    assert.equal(deliveries.length,0)
+    ids.push(r.run)
+  }
+  {
+    const sourceFile=join(rootFor('demo'),'scale.py'),original=read(sourceFile)
+    const {ops,deliveries}=fixedOps()
+    let calls=0
+    try{
+      const r=await run(demo(),async()=>{
+        if(++calls===2)fs.writeFileSync(sourceFile,original+'\n# baseline drift\n')
+        return true
+      },ops)
+      assert.equal(r.status,'BLOCKED')
+      assert.match(r.detail,/Source changed: scale\.py/)
+      assert.equal(deliveries.length,0)
+      ids.push(r.run)
+    }finally{fs.writeFileSync(sourceFile,original)}
+  }
+  {
+    let dir
+    const base=mockOps()
+    const {ops,deliveries}=fixedOps({verify:async(d,args)=>{dir=d;return base.verify(d,args)}})
+    let calls=0
+    const r=await run(demo(),async()=>{
+      if(++calls===2)save(inside(dir,'delivery-claim.json'),{duplicate:true})
+      return true
+    },ops)
+    assert.equal(r.status,'BLOCKED')
+    assert.match(r.detail,/Duplicate delivery confirmation/)
+    assert.equal(deliveries.length,0)
+    assert(!fs.existsSync(join(r.dir,'delivery-request.json')))
+    assert(!fs.existsSync(join(r.dir,'delivery.json')))
+    ids.push(r.run)
+  }
+  console.log('APPROVAL invalid',...ids)
+})
+
+function blockedFixed(limits){
+  const a=demo()
+  if(limits!==undefined)withLimits(a,limits)
+  const base=mockOps()
+  let failRed=true,verifyCalls=0,reviewCalls=0,implementCalls=0
+  const verify=async(d,args)=>{
+    verifyCalls++
+    if(args[0]==='/checks/probe.py')return {code:0,out:'4 independent examples passed',err:''}
+    if(args.at(-1)==='tests.test_scale')return base.verify(d,args)
+    if(failRed)return {code:1,out:'unexpected ERROR',err:''}
+    return base.verify(d,args)
+  }
+  const {ops,deliveries}=fixedOps({verify,
+    implement:async p=>{implementCalls++;return fakePi(p)},
+    review:async p=>{reviewCalls++;return fakeReview(p)}})
+  return {a,base,ops,deliveries,clearRed:()=>{failRed=false},
+    counts:()=>({verifyCalls,reviewCalls,implementCalls})}
+}
+function writeRevision(run,data){
+  const dir=join(runtime,'workspace/revisions')
+  fs.mkdirSync(dir,{recursive:true})
+  const file=join(dir,run+'-1.json')
+  fs.writeFileSync(file,JSON.stringify(data),{flag:'wx'})
+  return file
+}
+const revisionEdit=b=>({path:'tests/test_'+b.a.slug.replaceAll('-','_')+'.py',
+  before:'import unittest',after:'# revised for exception\nimport unittest'})
+
+test('approval-gate: directory expansion asks a separate exception and is never reused by another ticket',async()=>{
+  const task={...demo(),context:['scale.py','offset.py'],extendWrite:['offset.py']}
+  const {ops,deliveries}=fixedOps(),reasons=[]
+  const r=await run(task,async reason=>{
+    reasons.push(reason)
+    if(reason.includes('例外审批（扩目录）'))assert(!fs.existsSync(join(rootFor('demo'),'.scratch',task.slug)))
+    return true
+  },ops)
+  assert.equal(r.status,'DELIVERY_REQUESTED',r.detail)
+  assert.equal(reasons.length,3)
+  assert.match(reasons[1],/例外审批（扩目录）.*offset\.py/)
+  assert.match(reasons[2],/最终交付审批/)
+  assert.equal(deliveries.length,1)
+  assert.equal(inspect(r.run,origin).all.filter(e=>e.step==='exception-granted'&&e.category==='directory').length,1)
+  const task2={...demo(),context:['scale.py','offset.py'],extendWrite:['offset.py']}
+  let impl=0
+  const second=fixedOps({implement:async p=>{impl++;return fakePi(p)}})
+  const denied=await run(task2,async reason=>!reason.includes('例外审批（扩目录）'),second.ops)
+  assert.equal(denied.status,'BLOCKED')
+  assert.match(denied.detail,/directory expansion/)
+  assert.equal(denied.ticket,undefined)
+  assert.equal(impl,0)
+  assert.equal(second.deliveries.length,0)
+  assert(!fs.existsSync(join(rootFor('demo'),'.scratch',task2.slug)))
+  console.log('APPROVAL directory',r.run,denied.run)
+})
+
+test('approval-gate: new dependency requests one candidate-bound exception before tests',async()=>{
+  for(const approve of [true,false]){
+    const {ops,deliveries}=fixedOps({implement:async p=>{
+      const reply=await fakePi(p)
+      const body=JSON.parse(reply.text)
+      body.edits[0].after='import decimal, unapproved_vendor as vendor\n    return value * factor'
+      reply.text=JSON.stringify(body)
+      return reply
+    }})
+    const reasons=[]
+    const r=await run(demo(),async reason=>{
+      reasons.push(reason)
+      if(reason.includes('例外审批（引入新依赖）'))return approve
+      return true
+    },ops)
+    assert.match(reasons[1],/例外审批（引入新依赖）.*unapproved_vendor/)
+    if(!approve){
+      assert.equal(r.status,'BLOCKED')
+      assert.match(r.detail,/Pending approval.*unapproved_vendor/)
+      assert.equal(deliveries.length,0)
+      assert(!fs.existsSync(join(r.dir,'red.log')))
+      assert(!fs.existsSync(join(r.dir,'review-input.txt')))
+    }else{
+      assert.equal(r.status,'DELIVERY_REQUESTED',r.detail)
+      assert.equal(deliveries.length,1)
+      assert.equal(reasons.length,3)
+      assert.match(reasons[2],/最终交付审批/)
+      assert(read(join(r.dir,'candidate.patch')).includes('unapproved_vendor'))
+      assert.equal(inspect(r.run,origin).all.filter(e=>e.step==='exception-granted'&&e.category==='dependency').length,1)
+    }
+    console.log('APPROVAL dependency',approve?'approved':'denied',r.run)
+  }
+})
+
+test('approval-gate: outbound, cost and acceptance changes each request a separate exception before action',async()=>{
+  for(const approve of [true,false]){
+    const b=blockedFixed()
+    const first=await run(b.a,async()=>true,b.ops)
+    assert.equal(first.status,'BLOCKED')
+    writeRevision(first.run,{parent:first.digest,note:'destination exception',
+      edits:[revisionEdit(b)],context:['scale.py:1-3','tests/test_scale.py']})
+    b.clearRed()
+    const before=b.counts(),reasons=[]
+    const signal=new AbortController().signal
+    const preview=await resumeCommand({ref:first.run},origin,signal,b.ops)
+    const text=await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops,
+      async reason=>{reasons.push(reason);return approve})
+    const done=inspect(first.run,origin)
+    assert.match(reasons[0],/例外审批（变更外发目的地）/)
+    if(!approve){
+      assert.equal(done.state.status,'BLOCKED')
+      assert.match(done.state.detail,/outbound destination change/)
+      assert.equal(b.deliveries.length,0)
+      assert.deepEqual(b.counts(),before)
+    }else{
+      assert.equal(done.state.status,'DELIVERY_REQUESTED',done.state.detail)
+      assert.equal(reasons.length,2)
+      assert.match(reasons[1],/最终交付审批/)
+      assert.equal(b.deliveries.length,1)
+      assert(b.counts().verifyCalls>before.verifyCalls)
+      assert.equal(b.counts().reviewCalls,before.reviewCalls+1)
+      assert.equal(done.all.filter(e=>e.step==='exception-granted'&&e.category==='destination').length,1)
+    }
+    console.log('APPROVAL destination',approve?'approved':'denied',first.run)
+  }
+  for(const approve of [true,false]){
+    const b=blockedFixed({})
+    const first=await run(b.a,async()=>true,b.ops)
+    assert.equal(first.status,'BLOCKED')
+    const file=join(runtime,'workspace/limits/demo-'+b.a.slug+'.json')
+    fs.writeFileSync(file,JSON.stringify({session:origin.session,until:Date.now()+120000,funds:100}))
+    writeRevision(first.run,{parent:first.digest,note:'cost exception',edits:[revisionEdit(b)]})
+    b.clearRed()
+    const before=b.counts(),reasons=[]
+    const signal=new AbortController().signal
+    const preview=await resumeCommand({ref:first.run},origin,signal,b.ops)
+    await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops,
+      async reason=>{reasons.push(reason);return approve})
+    const done=inspect(first.run,origin)
+    assert.match(reasons[0],/例外审批（增加费用或额度）/)
+    if(!approve){
+      assert.equal(done.state.status,'BLOCKED')
+      assert.match(done.state.detail,/cost limit change/)
+      assert.equal(b.deliveries.length,0)
+      assert.deepEqual(b.counts(),before)
+    }else{
+      assert.equal(done.state.status,'DELIVERY_REQUESTED',done.state.detail)
+      assert.equal(reasons.length,2)
+      assert.equal(b.deliveries.length,1)
+      assert.equal(done.all.filter(e=>e.step==='exception-granted'&&e.category==='cost').length,1)
+      assert.equal(done.c.policy.funds,0)
+      assert.equal(JSON.parse(read(join(done.state.dir,'contract.json'))).policy.funds,100)
+    }
+    console.log('APPROVAL cost',approve?'approved':'denied',first.run)
+  }
+  for(const approve of [true,false]){
+    const b=blockedFixed()
+    const first=await run(b.a,async()=>true,b.ops)
+    assert.equal(first.status,'BLOCKED')
+    writeRevision(first.run,{parent:first.digest,note:'acceptance exception',edits:[revisionEdit(b)],
+      acceptance:{regression:['tests.test_scale.ExistingScale']}})
+    b.clearRed()
+    const base=mockOps()
+    let verifyCalls=0
+    b.ops.verify=async(d,args)=>{
+      verifyCalls++
+      if(args[0]==='/checks/probe.py')return {code:0,out:'4 independent examples passed',err:''}
+      if(args.at(-1)==='tests.test_scale'||args.at(-1)==='tests.test_scale.ExistingScale')
+        return {code:0,out:'',err:'test_positive (tests.test_scale.ExistingScale) ... ok\n'+
+          'test_negative (tests.test_scale.ExistingScale) ... ok\nRan 2 tests in 0.1s\nOK'}
+      return base.verify(d,args)
+    }
+    const reasons=[]
+    const signal=new AbortController().signal
+    const preview=await resumeCommand({ref:first.run},origin,signal,b.ops)
+    await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops,
+      async reason=>{reasons.push(reason);return approve})
+    const done=inspect(first.run,origin)
+    assert.match(reasons[0],/例外审批（修改验收条件）/)
+    if(!approve){
+      assert.equal(done.state.status,'BLOCKED')
+      assert.match(done.state.detail,/acceptance change/)
+      assert.equal(b.deliveries.length,0)
+      assert.equal(verifyCalls,0)
+    }else{
+      assert.equal(done.state.status,'DELIVERY_REQUESTED',done.state.detail)
+      assert.equal(reasons.length,2)
+      assert.equal(b.deliveries.length,1)
+      assert(verifyCalls>0)
+      const proof=JSON.parse(read(join(done.state.dir,'verification.json')))
+      assert.deepEqual(proof.rules.regression,['tests.test_scale.ExistingScale'])
+      assert.equal(proof.summary.baseline.source,'executed')
+      assert.equal(done.all.filter(e=>e.step==='exception-granted'&&e.category==='acceptance').length,1)
+    }
+    console.log('APPROVAL acceptance',approve?'approved':'denied',first.run)
+  }
+})
+
+test('approval-gate: cost exception covers call and time limits increased on resume',async()=>{
+  const b=blockedFixed({})
+  const first=await run(b.a,async()=>true,b.ops)
+  assert.equal(first.status,'BLOCKED')
+  const file=join(runtime,'workspace/limits/demo-'+b.a.slug+'.json')
+  fs.writeFileSync(file,JSON.stringify({session:origin.session,until:Date.now()+120000,
+    pi:{steps:2,ms:500000}}))
+  writeRevision(first.run,{parent:first.digest,note:'limit exception',edits:[revisionEdit(b)]})
+  b.clearRed()
+  const before=b.counts(),reasons=[]
+  const signal=new AbortController().signal
+  const preview=await resumeCommand({ref:first.run},origin,signal,b.ops)
+  await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops,
+    async reason=>{reasons.push(reason);return true})
+  const done=inspect(first.run,origin)
+  assert.match(reasons[0],/例外审批（增加费用或额度）/)
+  assert.equal(done.state.status,'DELIVERY_REQUESTED',done.state.detail)
+  assert.equal(reasons.length,2)
+  assert.match(reasons[1],/最终交付审批/)
+  assert.equal(b.deliveries.length,1)
+  assert(b.counts().verifyCalls>before.verifyCalls)
+  assert.equal(done.all.filter(e=>e.step==='exception-granted'&&e.category==='cost').length,1)
+  const latest=JSON.parse(read(join(done.state.dir,'contract.json')))
+  assert.deepEqual([latest.policy.pi.steps,latest.policy.pi.ms],[2,500000])
+  console.log('APPROVAL cost limits',first.run)
+})
+
+test('approval-gate: resume preview seal binds all acceptance fields',async()=>{
+  const b=blockedFixed()
+  const first=await run(b.a,async()=>true,b.ops)
+  assert.equal(first.status,'BLOCKED')
+  const file=writeRevision(first.run,{parent:first.digest,note:'acceptance preview seal',
+    edits:[revisionEdit(b)],acceptance:{requiredArtifacts:['result.json']}})
+  b.clearRed()
+  const signal=new AbortController().signal
+  const preview=await resumeCommand({ref:first.run},origin,signal,b.ops)
+  assert.match(preview,/验收条件/)
+  const changed=JSON.parse(read(file))
+  changed.acceptance.requiredArtifacts=['result.json','other.txt']
+  fs.writeFileSync(file,JSON.stringify(changed))
+  const before=b.counts()
+  await assert.rejects(resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops),
+    /changed preview/)
+  assert.deepEqual(b.counts(),before)
+  assert.equal(b.deliveries.length,0)
+  console.log('APPROVAL acceptance seal',first.run)
+})
+
+test('approval-gate: pre-#13 legacy archive resume restores recorded routing without gaining a new route',async()=>{
+  const b=blockedFixed({})
+  const first=await run(b.a,async()=>true,b.ops)
+  assert.equal(first.status,'BLOCKED')
+  assert(first.routing)
+  const contractPath=join(first.dir,'contract.json')
+  const contract=JSON.parse(read(contractPath))
+  delete contract.approvalMode
+  delete contract.policy.approvalMode
+  fs.writeFileSync(contractPath,JSON.stringify(contract,null,2)+'\n')
+  const hashesPath=join(first.dir,'hashes.json')
+  const hashes=JSON.parse(read(hashesPath))
+  hashes['contract.json']=hash(read(contractPath))
+  fs.writeFileSync(hashesPath,JSON.stringify(hashes))
+  const archived=inspect(first.run,origin)
+  assert.equal(archived.state.proof,true)
+  assert.equal(archived.c.approvalMode,undefined)
+  assert.equal(archived.c.routing.level,first.routing.level)
+  writeRevision(first.run,{parent:first.digest,note:'legacy archive route resume',edits:[revisionEdit(b)]})
+  b.clearRed()
+  const before=b.counts()
+  const signal=new AbortController().signal
+  const preview=await resumeCommand({ref:first.run},origin,signal,
+    {...mockOps(),implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC'),verify:()=>assert.fail('verify')})
+  assert(!preview.includes('风险选路'))
+  await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops)
+  const done=inspect(first.run,origin)
+  assert.equal(done.state.status,'WAIT_FINAL_APPROVAL',done.state.detail)
+  assert.equal(done.result.approvalMode,'legacy')
+  assert.equal(done.result.routing.level,first.routing.level)
+  assert.equal(JSON.parse(read(join(done.state.dir,'routing.json'))).level,first.routing.level)
+  const latest=JSON.parse(read(join(done.state.dir,'contract.json')))
+  assert.equal(latest.approvalMode,'legacy')
+  assert.equal(latest.routing.level,first.routing.level)
+  assert(done.state.usage.pi>0)
+  assert(done.state.ptcSent)
+  assert.equal(b.deliveries.length,0)
+  assert(!fs.existsSync(join(done.state.dir,'delivery-request.json')))
+  assert.equal(b.counts().implementCalls,before.implementCalls)
+  console.log('APPROVAL legacy routing',first.run)
+})
+
+test('approval-gate: legacy ticket resume keeps old calls, cost, scope and approval flow',async()=>{
+  const a=withLimits(demo(),{approvalMode:'legacy',pi:{steps:2},ptc:{steps:1}})
+  const {ops,deliveries}=fixedOps()
+  let gates=0
+  const first=await run(a,async()=>{
+    gates++
+    return gates===1
+  },ops)
+  assert.equal(gates,2)
+  assert.equal(first.status,'BLOCKED')
+  assert.equal(first.phase,'code-approval')
+  assert.equal(first.approvalMode,'legacy')
+  const c=inspect(first.run,origin).c
+  assert.equal(c.approvalMode,'legacy')
+  assert.equal(c.routing??null,null)
+  const signal=new AbortController().signal
+  const preview=await resumeCommand({ref:first.run},origin,signal,
+    {...mockOps(),implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC'),verify:()=>assert.fail('verify')})
+  assert(!preview.includes('风险选路'))
+  const doneText=await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,ops)
+  assert.match(doneText,/WAIT_FINAL_APPROVAL/)
+  const done=inspect(first.run,origin)
+  assert.equal(done.state.status,'WAIT_FINAL_APPROVAL')
+  assert.equal(done.state.proof,true)
+  assert.equal(done.result.approvalMode,'legacy')
+  assert.equal(done.state.usage.pi,123)
+  assert.equal(done.state.usage.ptc,234)
+  assert.equal(done.state.usage.total,357)
+  assert.equal(deliveries.length,0)
+  assert(!fs.existsSync(join(done.state.dir,'delivery-request.json')))
+  assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(done.all.filter(e=>e.step==='pi-dispatched').length,1)
+  assert.equal(done.all.filter(e=>e.step==='ptc-dispatched').length,1)
+  assert.equal(done.all.filter(e=>e.step==='decision'&&e.phase==='final-approval').length,0)
+  assert.equal(done.all.filter(e=>e.step==='exception-granted').length,0)
+  assert.equal(done.c.policy.pi.steps,2)
+  assert.equal(done.c.policy.ptc.steps,1)
+  assert.equal(done.c.policy.rework,undefined)
+  assert.equal(done.c.policy.codex,undefined)
+  assert.deepEqual(done.c.files,a.files)
+  assert.deepEqual(done.c.context,a.context)
+  console.log('APPROVAL legacy',first.run)
+})
+
 test('dispatch limits survive status replay and stop at the first boundary before provider calls',async()=>{
   for(const [limits,reason] of [
     [{pi:{maxInput:2,maxOutput:1}},/input limit/],
@@ -964,9 +1490,9 @@ const changeScale=async(call,test)=>{
 }
 
 // Real isolated development, controlled provider receipts and formal Docker output.
-function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30000,passesAfter=Infinity,limits={},who=origin}={}){
+function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30000,passesAfter=Infinity,limits={},who=origin,mode='legacy'}={}){
   const a={...demo(),budget},test=validate(a)
-  withLimits(a,{rework:{max,stalled,until},...limits})
+  withLimits(a,{approvalMode:mode,rework:{max,stalled,until},...limits})
   t.after(()=>fs.unlinkSync(join(runtime,'workspace/limits/demo-'+a.slug+'.json')))
   const controller=new AbortController(),sent=[],approvals=[],verified=[]
   const id='test_negative (tests.test_scale.ExistingScale.test_negative)'
@@ -1302,6 +1828,41 @@ test('rework-gate: only a minimal verified assertion reaches fresh Pi; identical
   assert.equal(s.candidate,f.verified[0])
   assert.match(statusText(r.run,origin),/duplicate candidate/i)
   await assert.rejects(prepare(r.run,origin))
+})
+
+test('approval-gate: authorized rework uses exactly opening and final approvals',inDocker,async t=>{
+  const f=reworkFixture(t,{mode:'two-fixed',passesAfter:1,stalled:3})
+  const deliveries=[]
+  f.ops.repoInfo=async project=>({project,root:rootFor('demo'),branch:'fixture-branch',head:'a'.repeat(40)})
+  f.ops.deliver=async request=>{deliveries.push(structuredClone(request));return {stub:true,delivered:true}}
+  const r=await f.start()
+  assert.equal(r.status,'DELIVERY_REQUESTED',r.detail)
+  assert.equal(f.approvals.length,2,r.detail)
+  assert.match(f.approvals[0],/批准本票/)
+  assert.match(f.approvals[1],/最终交付审批/)
+  assert(!f.approvals.some(x=>x.includes('批准在断网 Docker')))
+  assert.equal(f.sent.length,2)
+  assert.equal(deliveries.length,1)
+  const req=deliveries[0]
+  assert.equal(req.candidate.digest,r.digest)
+  assert.equal(req.evidence.review,hash(read(join(r.dir,'review.json'))))
+  assert.equal(req.usage.pi,3000)
+  assert(req.usage.ptc>0)
+  assert.equal(req.evidence.limitations,'No external model called')
+  assert.match(f.approvals[1],new RegExp('候选 SHA-256 '+r.digest))
+  const done=inspect(r.run,origin)
+  assert.equal(done.state.proof,true)
+  assert.equal(done.state.formalReworks,1)
+  assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(done.all.filter(e=>e.step==='decision'&&e.phase==='contract').length,1)
+  assert.equal(done.all.filter(e=>e.step==='decision'&&e.phase==='final-approval').length,1)
+  const parent=join(r.dir,'..')
+  assert.equal(JSON.parse(read(join(parent,'result.json'))).status,'FORMAL_FAILED')
+  assert.equal(JSON.parse(read(join(parent,'failure.json'))).digest,JSON.parse(read(join(parent,'result.json'))).digest)
+  assert.equal(r.delivered,false)
+  assert.equal(r.delivery.stub,true)
+  assert.equal(r.delivery.delivered,false)
+  console.log('APPROVAL rework',r.run)
 })
 
 for(const [name,limits,rounds,reason] of [
@@ -1652,7 +2213,7 @@ test('PTC approval is held when metered charges are unknown or exceed available 
 })
 
 test('a renewed quota after restart is explicit in the resume seal, no silent price changes',async()=>{
-  const a=withLimits(demo(),{ptc:{fee:5},funds:10})
+  const a=withLimits(demo(),{ptc:{fee:5},funds:10,approvalMode:'legacy'})
   let approval=0
   const r=await run(a,async()=>++approval===1,mockOps())
   assert.equal(r.phase,'code-approval')
@@ -1710,7 +2271,7 @@ test('an impossible review request stops the ticket before it can spend on Pi',a
 })
 
 test('only a confirmed new quota window can release an old zero balance, preserving all ticket charges',async()=>{
-  const limits={pi:{pool:'shared'},ptc:{pool:'shared'},pools:{shared:14000},windows:{shared:'w1'}}
+  const limits={pi:{pool:'shared'},ptc:{pool:'shared'},pools:{shared:14000},windows:{shared:'w1'},approvalMode:'legacy'}
   const a=withLimits(demo(),limits)
   let pi=0,ptc=0
   const ops={...mockOps(),implement:async p=>{
@@ -2091,7 +2652,7 @@ test('side-effect-free transient failures retry within config, real faults stop 
 })
 
 test('recovery-gate: a user stop persists without any new dispatch and resumes only on explicit approval',async()=>{
-  const a=demo()
+  const a=legacy(demo())
   const ctrl=new AbortController()
   let pi=0,ptc=0,gates=0
   const ops={...mockOps(),implement:async p=>{pi++;return fakePi(p)},review:async p=>{ptc++;return fakeReview(p)}}

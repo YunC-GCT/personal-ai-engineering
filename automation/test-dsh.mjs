@@ -21,6 +21,7 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
   const agentDir=fs.mkdtempSync(join(work,'pi-provider-'))
   const fixture=await offlinePi(agentDir,request,scenario,upstreamMarkers)
   let formal=0,sessions=0,file
+  const deliveries=[]
   const checkRemoved=async dir=>{
     const dev=JSON.parse(read(join(dir,'development.json')))
     const lookup=await local.engine(['ps','-aq','--filter','id='+dev.environment.id])
@@ -45,6 +46,7 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
         sessions++
         return receipt
       },review,
+      deliver:async request=>{deliveries.push(request);return local.deliveryStub(request)},
       verify:async(dir,args,active)=>{
         if(formal++>0)await checkRemoved(dir)
         return local.verify(dir,args,active)
@@ -52,7 +54,7 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
     console.log('DEMO',scenario,result.run,result.status,result.phase,result.detail,'provider calls',fixture.requests)
     assert.equal(sessions,analyze?3:['rework','review'].includes(scenario)?2:1,'Each development pass must finish its own Pi CLI')
     if(formal===1)await checkRemoved(result.dir)
-    return {result,requests:fixture.requests,feedback:fixture.feedback,formal,repair:fixture.repair,analysis:fixture.analysis}
+    return {result,requests:fixture.requests,feedback:fixture.feedback,formal,repair:fixture.repair,analysis:fixture.analysis,deliveries}
   }finally{
     await fixture.close()
     if(file)fs.unlinkSync(file)
@@ -116,9 +118,29 @@ console.log('Unbilled demo only',work)
 {
   const root=await launch('root',['OFFLINE DEMO ONLY',...upstreamMarkers].join(' '),'analysis')
   assert.equal(root.code,0)
-  const {result:r,requests,repair,analysis}=root.sample
+  const {result:r,requests,repair,analysis,deliveries}=root.sample
   const {state:s,path,all}=inspect(r.run,r.origin)
-  assert.equal(s.status,'WAIT_FINAL_APPROVAL',s.detail)
+  assert.equal(r.status,'DELIVERY_REQUESTED',r.detail)
+  assert.equal(s.status,'DELIVERY_REQUESTED',s.detail)
+  assert.equal(s.kind,'待交付')
+  assert.equal(s.proof,true)
+  assert.equal(r.delivered,false)
+  assert.equal(r.delivery.stub,true)
+  assert.equal(r.delivery.delivered,false)
+  assert.equal(s.delivery?.stub,true)
+  assert.equal(deliveries.length,1)
+  assert.equal(deliveries[0].candidate.digest,r.digest)
+  assert.equal(deliveries[0].evidence.verification,hash(read(join(r.dir,'verification.json'))))
+  assert.equal(deliveries[0].evidence.review,hash(read(join(r.dir,'review.json'))))
+  assert.equal(deliveries[0].repository.project,'demo')
+  assert.equal(deliveries[0].repository.base,'PAES DEMO')
+  assert.equal(typeof deliveries[0].repository.branch,'string')
+  assert.equal(deliveries[0].operation.type,'create-local-commit')
+  assert.equal(deliveries[0].operation.push,false)
+  assert.equal(deliveries[0].candidate.test,'tests/test_'+s.slug.replaceAll('-','_')+'.py')
+  assert(deliveries[0].candidate.patch.includes('b/scale.py'))
+  assert.equal(statusText(r.run,r.origin).includes('交付请求已由替身记录'),true)
+  assert.equal(root.err.match(/FIXTURE APPROVAL paes_delivery/g)?.length,2)
   assert.equal(requests,9)
   assert.deepEqual(root.reviews,[r.digest])
   assert.equal(analysis.length,1)
@@ -149,8 +171,8 @@ console.log('Unbilled demo only',work)
 {
   const root=await launch('root','OFFLINE DEMO ONLY','review')
   assert.equal(root.code,0)
-  const {result:r,repair}=root.sample
-  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  const {result:r,repair,deliveries}=root.sample
+  assert.equal(r.status,'DELIVERY_REQUESTED',r.detail)
   const {state:s,path,all,c}=inspect(r.run,r.origin)
   const [a,b]=path
   const parent=hash(read(join(a,'candidate.patch')))
@@ -164,7 +186,11 @@ console.log('Unbilled demo only',work)
   assert.deepEqual(root.reviews,[parent,r.digest])
   assert.equal(all.filter(e=>e.step==='ticket').length,1)
   assert.equal(all.filter(e=>e.step==='baseline-start').length,1)
-  assert.deepEqual([s.status,s.candidate,s.formalReworks,s.usage.ptc],['WAIT_FINAL_APPROVAL',r.digest,1,14])
+  assert.deepEqual([s.status,s.candidate,s.formalReworks,s.usage.ptc],['DELIVERY_REQUESTED',r.digest,1,14])
+  assert.equal(deliveries.length,1)
+  assert.equal(deliveries[0].candidate.digest,r.digest)
+  assert.equal(deliveries[0].evidence.review,hash(read(join(r.dir,'review.json'))))
+  assert.equal(root.err.match(/FIXTURE APPROVAL paes_delivery/g)?.length,2)
   const packet=JSON.parse(read(join(b,'review-input.txt')).split('\n').at(-1))
   assert.deepEqual(packet.recheck,{parent,findings:first.findings})
   assert.equal(packet.observations.early.exit,0)
@@ -174,7 +200,7 @@ console.log('Unbilled demo only',work)
   assert.equal(read(join(a,'code',c.test)),read(join(b,'code',c.test)))
   assert.notEqual(...path.map(dir=>JSON.parse(read(join(dir,'ptc-usage.json'))).session))
   const status=statusText(r.run,r.origin)
-  for(const field of [parent,first.coverage,first.findings[0],'同系列','待最终批准'])assert(status.includes(field),field)
+  for(const field of [parent,first.coverage,first.findings[0],'同系列','交付请求已由替身记录','未交付'])assert(status.includes(field),field)
   assert(root.out.includes('fixture-ok'))
   console.log('PASS independent DSH return, early failure probe, fresh Pi and bound second review',r.run,parent,r.digest)
 }
@@ -183,8 +209,8 @@ for(const scenario of ['pass','rework']){
   const root=await launch('root','OFFLINE DEMO ONLY',scenario)
   const rootSample=root.sample
   assert.equal(root.code,0)
-  assert.equal(rootSample?.result.status,'WAIT_FINAL_APPROVAL',rootSample?.result.detail)
-  const {result,requests,feedback,formal,repair}=rootSample
+  assert.equal(rootSample?.result.status,'DELIVERY_REQUESTED',rootSample?.result.detail)
+  const {result,requests,feedback,formal,repair,deliveries}=rootSample
   assert.equal(requests,rework?6:4)
   assert.equal(result.usage.root,14)
   assert.equal(result.usage.pi,requests*123)
@@ -197,14 +223,24 @@ for(const scenario of ['pass','rework']){
   for(const [path,digest] of Object.entries(files))assert.equal(hash(fs.readFileSync(join(result.dir,path))),digest)
   const who={...result.origin,tokens:21}
   const {all,c,state}=inspect(result.run,who)
-  assert.equal(state.status,'WAIT_FINAL_APPROVAL')
+  assert.equal(state.status,'DELIVERY_REQUESTED')
+  assert.equal(state.kind,'待交付')
+  assert.equal(state.delivery?.stub,true)
+  assert.equal(state.delivery?.delivered,false)
+  assert.equal(deliveries.length,1)
+  assert.equal(deliveries[0].candidate.digest,result.digest)
+  assert.equal(deliveries[0].evidence.verification,hash(read(join(result.dir,'verification.json'))))
+  assert.equal(deliveries[0].evidence.review,hash(read(join(result.dir,'review.json'))))
+  assert.equal(deliveries[0].repository.project,'demo')
+  assert.equal(deliveries[0].operation.push,false)
+  assert.equal(root.err.match(/FIXTURE APPROVAL paes_delivery/g)?.length,2)
   assert.deepEqual([state.selfTestRounds,state.formalReworks],[2,rework?1:0])
   const dev=JSON.parse(read(join(result.dir,'development.json')))
   const acceptance=JSON.parse(read(join(result.dir,'verification.json')))
   assert.equal(dev.digest,result.digest)
   assert.equal(dev.digest,acceptance.digest)
   assert.equal(files['candidate.patch'],dev.digest)
-  const approvals=Array.from(root.err.matchAll(/FIXTURE PATCH ([a-f0-9]{64})/g),m=>m[1])
+  const approvals=Array.from(root.err.matchAll(/FIXTURE FINAL ([a-f0-9]{64})/g),m=>m[1])
   if(rework){
     const parent=dirname(result.dir)
     const first=JSON.parse(read(join(parent,'result.json')))
@@ -216,7 +252,7 @@ for(const scenario of ['pass','rework']){
     assert.equal(first.digest,hash(read(join(parent,'candidate.patch'))))
     assert.equal(result.parent,first.digest)
     assert.notEqual(result.digest,first.digest)
-    assert.deepEqual(approvals,[first.digest,result.digest])
+    assert.deepEqual(approvals,[result.digest])
     assert.deepEqual(original.selfTests.map(t=>t.passed),[true])
     assert.deepEqual(dev.selfTests.map(t=>t.passed),[true])
     assert.equal(failed.kind,'implementation')
