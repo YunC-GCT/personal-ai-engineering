@@ -34,6 +34,7 @@ export function bill(path,records,origin,cap,reserve=reviewReserve){
     const dir=path[i], receipts=new Map(),holds=new Map(),windows=new Map(),metered=new Set()
     const unsent=unsentNames(events)
     for(const event of events){
+      if(event.step==='review-returned'&&event.recheck)u.reserve=reserve
       if(event.step==='start'&&count(event.origin?.tokens))prior=Math.max(prior,event.origin.tokens)
       const role=/^(pi|ptc|codex)-dispatched$/.exec(event.step)?.[1]
       if(!role)continue

@@ -27,6 +27,7 @@
 !/automation/demo/
 /automation/demo/*
 !/automation/demo/probe.py
+!/automation/demo/early.py
 !/automation/demo/scale.py
 !/automation/demo/offset.py
 !/automation/demo/tests/

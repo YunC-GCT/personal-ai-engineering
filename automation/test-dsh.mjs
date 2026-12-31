@@ -27,12 +27,14 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
     assert.equal(lookup.out.trim(),'','Development container must have been removed')
   }
   try{
-    if(pi||scenario==='rework'){
+    const analyze=scenario==='analysis'
+    if(pi||analyze||['rework','review'].includes(scenario)){
       const dir=join(runtime,'workspace/limits')
       fs.mkdirSync(dir,{recursive:true})
       const path=join(dir,'demo-'+request.slug+'.json'),until=Date.now()+120000
-      const rework=scenario==='rework'?{max:2,stalled:2,until}:undefined
-      save(path,{session:origin.session,until,pi,rework})
+      const rework=scenario==='review'?{max:2,reviewProbe:'early-mode'}:analyze||scenario==='rework'?{max:2}:undefined
+      save(path,{session:origin.session,until,pi:analyze?{steps:9}:pi,rework,ptc:scenario==='review'?{steps:2}:undefined,
+        codex:analyze?{port:fixture.port}:undefined})
       file=path
     }
     const result=await deliver(request,gate,signal,origin,{...local,checkLocal:s=>local.checkLocal(s,true),
@@ -47,16 +49,16 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
         return local.verify(dir,args,active)
       }})
     console.log('DEMO',scenario,result.run,result.status,result.phase,result.detail,'provider calls',fixture.requests)
-    assert.equal(sessions,scenario==='rework'?2:1,'Each development pass must finish its own Pi CLI')
+    assert.equal(sessions,analyze?3:['rework','review'].includes(scenario)?2:1,'Each development pass must finish its own Pi CLI')
     if(formal===1)await checkRemoved(result.dir)
-    return {result,requests:fixture.requests,feedback:fixture.feedback,formal,repair:fixture.repair}
+    return {result,requests:fixture.requests,feedback:fixture.feedback,formal,repair:fixture.repair,analysis:fixture.analysis}
   }finally{
     await fixture.close()
     if(file)fs.unlinkSync(file)
   }
 }
 async function launch(mode,prompt,scenario){
-  const home=join(work,scenario,mode),profile=join(home,'profiles/offline')
+  const home=join(fs.mkdtempSync(join(work,scenario+'-')),mode),profile=join(home,'profiles/offline')
   fs.mkdirSync(profile,{recursive:true})
   for(const f of ['package.json','cordis.yml']) fs.copyFileSync(join(conf,f),join(profile,f))
   let patch=read(join(conf,'cordis.patch.yml')).replace('provider: deepseek-account','provider: fixture')
@@ -85,7 +87,13 @@ async function launch(mode,prompt,scenario){
     console.log('Native DSH request',origin)
     try{
       sample=await exercise(a,gate,signal,{...origin,simulation:true},scenario,async packet=>{
-        reviews.push(JSON.parse(packet.split('\n').at(-1)).patch_sha256)
+        const input=JSON.parse(packet.split('\n').at(-1))
+        const {state:s}=inspect(a.slug,origin)
+        assert.equal(hash(read(join(s.dir,'verification.json'))),input.evidence_sha256)
+        assert.equal(read(join(s.dir,'candidate.patch')),input.patch)
+        assert(input.context.includes('def scale('))
+        assert.deepEqual(input.observations,JSON.parse(read(join(s.dir,'verification.json'))).summary)
+        reviews.push(input.patch_sha256)
         return local.parseReview(await launch('ptc',packet,scenario))
       })
       return sample.result
@@ -103,6 +111,68 @@ async function launch(mode,prompt,scenario){
   return {code,out,err,sample,reviews}
 }
 console.log('Unbilled demo only',work)
+{
+  const root=await launch('root','OFFLINE DEMO ONLY','analysis')
+  assert.equal(root.code,0)
+  const {result:r,requests,repair,analysis}=root.sample
+  const {state:s,path,all}=inspect(r.run,r.origin)
+  assert.equal(s.status,'WAIT_FINAL_APPROVAL',s.detail)
+  assert.equal(requests,9)
+  assert.deepEqual(root.reviews,[r.digest])
+  assert.equal(analysis.length,1)
+  const failed=JSON.parse(read(join(path[1],'failure.json')))
+  const problem=analysis[0]
+  assert.deepEqual(problem,{contract:{file:'scale.py',target:'scale',assertion:'self.assertEqual(scale(7, 0), 0)'},
+    code:read(join(path[1],'code/scale.py')).trim(),failure:failed.feedback})
+  const advice=JSON.parse(repair)
+  assert.equal(advice.parent,failed.digest)
+  assert.equal(advice.advice,'Remove the development marker dependency; multiply all inputs.')
+  assert.equal(r.parent,failed.digest)
+  assert.equal(all.filter(e=>e.step==='ticket').length,1)
+  assert.deepEqual([...new Set(all.filter(e=>e.step==='start').map(e=>e.origin.session))],[r.origin.session])
+  assert.equal(all.filter(e=>e.step==='codex-dispatched').length,1)
+  assert.equal(all.filter(e=>e.step==='baseline-start').length,1)
+  assert.deepEqual([s.formalReworks,s.selfTestRounds,s.usage.pi,s.usage.codex,s.usage.ptc,s.usage.total],[2,3,1107,87,7,1215])
+  assert.equal(JSON.parse(read(join(path[1],'analysis.json'))).advice,advice.advice)
+  const proof=JSON.parse(read(join(r.dir,'verification.json')))
+  assert.equal(proof.protectedTests,failed.protectedTests)
+  assert.deepEqual(proof.rules,failed.rules)
+  assert.deepEqual([proof.summary.green.exit,proof.summary.regression.tests.length,proof.summary.probe.exit],[0,2,0])
+  assert(root.out.includes('fixture-ok'))
+  console.log('PASS one minimal Codex analysis, same DSH root, fresh Pi, formal verification and independent PTC',r.run,r.digest)
+}
+{
+  const root=await launch('root','OFFLINE DEMO ONLY','review')
+  assert.equal(root.code,0)
+  const {result:r,repair}=root.sample
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  const {state:s,path,all,c}=inspect(r.run,r.origin)
+  const [a,b]=path
+  const parent=hash(read(join(a,'candidate.patch')))
+  const first=JSON.parse(read(join(a,'review.json')))
+  assert.equal(first.verdict,'request_changes')
+  assert.equal(first.patch_sha256,parent)
+  assert.match(first.findings[0],/early failure/)
+  assert.deepEqual(JSON.parse(repair),{parent,findings:first.findings})
+  assert.equal(r.parent,parent)
+  assert.notEqual(r.digest,parent)
+  assert.deepEqual(root.reviews,[parent,r.digest])
+  assert.equal(all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(all.filter(e=>e.step==='baseline-start').length,1)
+  assert.deepEqual([s.status,s.candidate,s.formalReworks,s.usage.ptc],['WAIT_FINAL_APPROVAL',r.digest,1,14])
+  const packet=JSON.parse(read(join(b,'review-input.txt')).split('\n').at(-1))
+  assert.deepEqual(packet.recheck,{parent,findings:first.findings})
+  assert.equal(packet.observations.early.exit,0)
+  assert.equal(packet.observations.regression.tests.length,2)
+  assert.match(read(join(a,'early.log')),/early failure missing mode/)
+  assert.match(read(join(b,'early.log')),/early failure mode passed/)
+  assert.equal(read(join(a,'code',c.test)),read(join(b,'code',c.test)))
+  assert.notEqual(...path.map(dir=>JSON.parse(read(join(dir,'ptc-usage.json'))).session))
+  const status=statusText(r.run,r.origin)
+  for(const field of [parent,first.coverage,first.findings[0],'同系列','待最终批准'])assert(status.includes(field),field)
+  assert(root.out.includes('fixture-ok'))
+  console.log('PASS independent DSH return, early failure probe, fresh Pi and bound second review',r.run,parent,r.digest)
+}
 for(const scenario of ['pass','rework']){
   const rework=scenario==='rework'
   const root=await launch('root','OFFLINE DEMO ONLY',scenario)

@@ -4,9 +4,9 @@ import json
 import sys
 
 
-def dependencies(text):
+def dependencies(tree):
     result = set()
-    for node in ast.walk(ast.parse(text or "")):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             result.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level:
@@ -24,6 +24,14 @@ def dependencies(text):
 data = json.load(sys.stdin)
 known = sys.stdlib_module_names.union(data["local"])
 pending = set()
-for before, after in data["changes"]:
-    pending.update(dependencies(after) - dependencies(before) - known)
-print(json.dumps(sorted(pending)))
+excerpt = None
+for path, before, after in data["changes"]:
+    tree = ast.parse(after)
+    pending.update(dependencies(tree) - dependencies(ast.parse(before or "")) - known)
+    if path == data.get("excerpt"):
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "scale"]
+        if len(functions) == 1:
+            source = ast.get_source_segment(after, functions[0])
+            if source and len(source) <= 2000:
+                excerpt = source
+print(json.dumps({"pending": sorted(pending), "excerpt": excerpt}, ensure_ascii=False))
