@@ -46,6 +46,7 @@ export function inside(base, rel) {
 }
 const permitted = /^(?:(?:core|map_pipeline|path_planner|path_postprocess|shared|tests|tools|motion_control|configs?|configurations)\/[\p{L}0-9._/-]+\.(?:py|ya?ml|json|csv)|tests\/fixtures\/[\p{L}0-9._/-]+\.(?:png|bmp|jpe?g)|main\.py)$/u
 export const demoFiles=Object.freeze(['scale.py','offset.py','tests/test_scale.py','tests/__init__.py'])
+export const riskLevels=Object.freeze(['L0','L1','L2','L3','L4'])
 export function sourceAllowed(project, file) {
   if (project === 'demo') return demoFiles.includes(file)
   return project==='sit' && permitted.test(file) && !/(?:^|\/)(?:venv|__pycache__|credentials?|secrets?|auth|private|keys?|tokens?|password)(?:[./_-]|$)/i.test(file)
@@ -97,8 +98,8 @@ export function basisDigest(dir) {
   return manifestDigest(Object.fromEntries(files))
 }
 export function validate(a) {
-  const {project,slug,title,goal,files,context,regression,budget,extendWrite=[]}=a
-  const allowed=['project','slug','title','goal','files','context','regression','budget','intent','extendWrite','redTest','redAssertion','requiredArtifacts']
+  const {project,slug,title,goal,files,context,regression,budget,extendWrite=[],risk,localEdits}=a
+  const allowed=['project','slug','title','goal','files','context','regression','budget','intent','extendWrite','redTest','redAssertion','requiredArtifacts','risk','localEdits']
   for(const key of Object.keys(a))check(allowed.includes(key),'Pending approval or unsupported change: '+clean(key))
   check(a.intent===undefined||['discuss','execute'].includes(a.intent),'Invalid intent')
   rootFor(project)
@@ -118,6 +119,19 @@ export function validate(a) {
     !/(?:hardware|vehicle|motion|drive|motor|ros2)/i.test(t)), 'Only offline unittest IDs are permitted')
   const test='tests/test_'+slug.replaceAll('-','_')+'.py'
   check(!fs.existsSync(inside(root,test)), 'New regression test path already exists')
+  check(risk===undefined||riskLevels.includes(risk),'Invalid risk level')
+  if(localEdits!==undefined){
+    check(Array.isArray(localEdits)&&localEdits.length>=2&&localEdits.length<=48,'Invalid local edits')
+    for(const e of localEdits){
+      check(e&&typeof e==='object'&&!Array.isArray(e)&&Object.keys(e).every(k=>['path','before','after'].includes(k))&&
+        Object.keys(e).length===3&&typeof e.path==='string'&&typeof e.before==='string'&&typeof e.after==='string'&&
+        e.before!==e.after&&e.before.length<=40000&&e.after.length<=40000,'Invalid local edits')
+      check(e.path===test||files.includes(e.path),'Local edit outside approved implementation or new test')
+      inside(root,e.path)
+    }
+    check(JSON.stringify(localEdits).length<65000,'Local edits too large')
+    clean(JSON.stringify(localEdits))
+  }
   return test
 }
 

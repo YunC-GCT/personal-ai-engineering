@@ -6,10 +6,11 @@ import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts,formalFailure} from './acceptance.mjs'
 import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
 import {analyzeFailure} from './analysis.mjs'
+import {classifyRisk,planRoute,contextualMaterial,routeText} from './routing.mjs'
 export {scanTests}
 import {develop} from './development.mjs'
 import {bill,events} from './usage.mjs'
-import {admit,dispatch,budgetPolicy,openDispatch,retryPlan} from './budget.mjs'
+import {admit,dispatch,budgetPolicy,openDispatch,retryPlan,planHeadroom} from './budget.mjs'
 import {standardOps} from './ops.mjs'
 import * as local from './adapters.mjs'
 
@@ -110,7 +111,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
   let phase='prepare',ticket,digest,review,baseline,approvedTicket,approvedSpec
   let selfTestRounds=resume?.selfTestRounds??0, formalReworks=resume?.formalReworks??0
   const repair=resume?.repair
-  let native=false,formalFailed=false,failure
+  let native=false,formalFailed=false,failure,routing=null,localPlan=null
   const proofs=new Map()
   const record=(name,data)=>{
     const path=inside(dir,name)
@@ -157,7 +158,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       usage,review:review?.verdict,origin,merged:false,
       evidenceMode:origin.simulation?'offline-fixture':a.project==='demo'?'demo':'project',
       attempt:resume?.attempt??0,parent:resume?.parent,selfTestRounds,formalReworks,failure:failure?.kind,
-      pendingRework:continuing&&['FORMAL_FAILED','REVIEW_RETURNED'].includes(status)}
+      pendingRework:continuing&&['FORMAL_FAILED','REVIEW_RETURNED'].includes(status),...(routing?{routing}: {})}
     if(ticket && sameTicket()) {
       const updated=continuing?read(ticket):read(ticket).replace('Status: claimed','Status: ready-for-human')
       const note='\n'+new Date().toISOString()+' · '+status+' · '+phase+(resume?' · 续验 '+resume.attempt:'')+
@@ -171,13 +172,28 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     save(join(dir,'hashes.json'),Object.fromEntries(proofs))
     return result
   }
+  const recordRoute=route=>{
+    routing=route
+    record('routing.json',route)
+    log('routing-decided',{level:route.level,reason:route.reason,path:route.path})
+  }
   try {
     log('start',{origin,slug:a.slug,project:a.project,run,attempt:resume?.attempt??0})
+    const classification=classifyRisk({...a,extendWrite})
+    check(a.localEdits===undefined||classification.level==='L1','Local edits are only allowed for L1 small adjustments')
     if(a.intent==='discuss'){
       phase='discussion'
-      record('contract.json',{...a,origin,run})
+      recordRoute(planRoute({a,classification}))
+      record('contract.json',{...a,origin,run,routing})
       log('decision',{phase,granted:false,outcome:'discuss'})
       return finish('DISCUSSION','Discussion only. No ticket or dispatch.')
+    }
+    if(classification.level==='L4'){
+      check(!resume,'L4 high-risk task requires a new authorization, not continuation')
+      recordRoute(planRoute({a,classification}))
+      record('contract.json',{...a,origin,run,routing})
+      phase='risk-authorization'
+      return finish('WAIT_AUTHORIZATION','L4 high-risk task waits for separate assessment and authorization. No ticket or dispatch.')
     }
     if(resume){
       ticket=resume.ticket;approvedTicket=resume.ticketHash;approvedSpec=resume.specHash
@@ -211,19 +227,29 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       check(baseline.manifest[path],'Missing regression '+name)
     }
     await local.checkDrift(a,baseline,test,signal)
-    const material=a.context.map(item=>excerpt(a.project,item)).join('\n\n')
+    const contextPlan=contextualMaterial(a.project,a.context,resume===null||!!resume.routing)
+    const plannedMaterial=contextPlan.planned
+    const material=contextPlan.material
     check(material.length<=60000,'Shorten prompt excerpts')
     for(const f of a.files)check(!baseline.manifest[f]||a.context.some(x=>x.split(':')[0]===f),'Include source for '+f)
     if(resume)check(hash(material)===resume.approval.contextHash,'Approved context changed')
-    const fixedDriver=!resume&&typeof ops.development==='function'
+    const skipPi=resume?.routing?.skipPi??classification.skipPi
+    if(skipPi&&!resume){
+      check(Array.isArray(a.localEdits)&&a.localEdits.length>0,'L1 local edits missing')
+      localPlan=applyEdits(code,a.files,test,a.localEdits)
+      localPlan.digest=hash(localPlan.patch)
+      check(localPlan.digest,'Empty local edit proposal')
+    }
+    const fixedDriver=!resume&&!skipPi&&typeof ops.development==='function'
     check(!fixedDriver||origin.simulation===true,'Fixed development driver requires an offline ticket')
     const fullDemo=a.project==='demo'&&a.context.every(f=>!f.includes(':'))&&
       a.regression.every(id=>a.context.includes(id.split('.').slice(0,2).join('/')+'.py'))
     // A continuation only enters the native development session when it still has to dispatch Pi.
-    native=(!resume||(!!resume.native&&!!resume.unsent))&&fullDemo&&typeof ops.piSession==='function'&&
+    native=!skipPi&&(!resume||(!!resume.native&&!!resume.unsent))&&fullDemo&&typeof ops.piSession==='function'&&
       (!origin.simulation||ops!==standardOps)
     const development=native||fixedDriver
     const policy=resume?.policy??budgetPolicy(a,origin,undefined,{development:native})
+    check(!skipPi||!policy.rework,'L1 deterministic edits do not support formal rework; use the Pi route')
     if(policy.rework?.reviewProbe)fs.copyFileSync(join(here,'demo/early.py'),join(checks,'early.py'))
     const trusted=snapshotDigest(checks)
     if(resume)check(resume.initial===initial && resume.trusted===trusted && resume.locked===locked &&
@@ -231,7 +257,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     if(repair)check(native,'Formal rework requires isolated Pi development')
     const version=resume?.original?.version??hash(JSON.stringify({development,native,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
     const scope='断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。'
-    const toolScope=native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope+
+    const toolScope=skipPi?'\nL1 小范围调整使用批准的精确本地编辑,跳过 Pi。':
+      native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope+
       (policy.rework?'\n正式验收证实实现缺陷后可另开隔离 Pi 会话，交回失败用例、必要输出与父摘要。仅改获批实现，冻结测试不变，每个新差异仍须批准。正式返工限制 '+JSON.stringify(policy.rework):'')+
       (policy.rework?.review?'\n独立评审明确退回时可将问题与父摘要交给 Pi，共用正式返工额度。复验通过后仅对新摘要复审一次，附待核实问题。':'')+
       (policy.codex?'\n相同正式用例返工后仍失败，可向本机 Codex 分析端点 127.0.0.1:'+policy.codex.port+
@@ -240,15 +267,9 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       fixedDriver?'\n离线 Pi SDK 工具使用 Shell 自测。'+scope:''
     const contract=resume?.original?.contract??(spec(a,test,baseline.base,run,version,native,policy)+toolScope+(resume?
       '\n本票续验 '+resume.attempt+(resume.edits?.length?'，复用已有 Pi 候选，禁止重派。':'，继续原票未完成的 Pi 派发。')+resume.note:''))
-    const piInput=resume?.piInput??(resume?'':development?clean(contract+(native?'\nRun self_test on '+test+' and act on the actual result. After it passes, finish without changing files.':'')+'\n'+material):clean(piRequest(contract,material,test)))
-    record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,
-      piInput:hash(piInput),contract})
+    const piInput=skipPi?null:(resume?.piInput??(resume?'':development?clean(contract+(native?'\nRun self_test on '+test+' and act on the actual result. After it passes, finish without changing files.':'')+'\n'+material):clean(piRequest(contract,material,test))))
     const paths=[...(resume?.history??[]),dir]
     const progress=()=>reworkProgress(paths.flatMap(events))
-    if(repair){
-      check(hash(piInput)===resume.approval.piInput,'Rework input changed')
-      record('pi-input.txt',piInput)
-    }
     const ledger={policy,signal,usage:()=>bill(paths,paths.map(events),origin,a.budget,policy.reserve),
       log,record:(name,meta)=>{
         record(name,meta)
@@ -256,27 +277,51 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
         usage[role]=role==='ptc'||native&&role==='pi'?ledger.usage()[role]:meta.tokens
       }}
     const estimate=(input,output)=>({input:Math.ceil(input.length/3),output})
-    const piEstimate=estimate(piInput,policy.pi.estimateOutput)
-    if(!resume){
+    const piEstimate=skipPi?null:estimate(piInput,policy.pi.estimateOutput)
+    if(resume?.routing){
+      routing=resume.routing
+      recordRoute(routing)
+    }else if(!resume){
+      recordRoute(planRoute({a,classification,policy,budgetPlan:planHeadroom(ledger.usage,piEstimate),
+        piInput,piInputDigest:skipPi?null:hash(piInput),material:plannedMaterial,localEditDigest:localPlan?.digest}))
+    }
+    record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,
+      routing,piInput:skipPi?null:hash(piInput),localEditDigest:localPlan?.digest??null,contract})
+    if(repair){
+      check(!skipPi&&hash(piInput)===resume.approval.piInput,'Rework input changed')
       record('pi-input.txt',piInput)
-      admit(ledger,'pi',piEstimate)
-      const minimum=estimate(reviewRequest(contract,material,'','0'.repeat(64),{}),policy.ptc.estimateOutput)
+    }
+    if(skipPi&&!resume)record('local-edits.json',{edits:a.localEdits,digest:localPlan.digest})
+    const ptcMaterial=routing?.materials?.ptc?.context===false?'':material
+    if(!resume){
+      const minimum=estimate(reviewRequest(contract,ptcMaterial,skipPi?localPlan.patch:'','0'.repeat(64),{}),policy.ptc.estimateOutput)
       check(minimum.input<=policy.ptc.maxInput,'Required review input limit. Reduce context.')
       check(minimum.output<=policy.ptc.maxOutput,'Required review output limit. Verify the plan.')
       check(minimum.input+minimum.output<=policy.reserve,'Insufficient review reserve. Revise the plan.')
+      if(skipPi)admit(ledger,'ptc',minimum)
+      else{
+        record('pi-input.txt',piInput)
+        admit(ledger,'pi',piEstimate)
+      }
       phase='contract'
       const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)),native,policy)+toolScope+
         '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract
-      await ask('批准本票、立票写入及'+(native?'一段有界的 Pi 开发会话':'一次 Pi 实施')+'？\n'+baseScope+
+      await ask('批准本票、立票写入及'+(skipPi?'L1 确定性本地修改（跳过 Pi）':native?'一段有界的 Pi 开发会话':'一次 Pi 实施')+'？\n'+
+        '风险选路 '+routeText(routing)+'\n'+baseScope+
         '\n本地预算限制（时间毫秒，金额为 CNY 百万分之一，周期池按 Token，输入输出为软估计，可能超出） '+JSON.stringify(policy)+
         '\n写入 '+ticketLocation(a)+'。已知主会话累计 '+usage.root+' Token，尚不含后续回复。'+
-        '\n审批前请核对外发原文 '+join(dir,'pi-input.txt')+'\n输入 SHA-256 '+hash(piInput)+'\n另需确认补丁才可执行测试和外发评审。')
+        (skipPi?'\n本地确定性修改 '+join(dir,'local-edits.json')+'\n补丁 SHA-256 '+localPlan.digest+
+          '\n'+localPlan.patch.slice(0,1100)+(localPlan.patch.length>1100?'\n…完整差异见本地本次审批材料':''):
+          '\n审批前请核对外发原文 '+join(dir,'pi-input.txt')+'\n输入 SHA-256 '+hash(piInput))+
+        '\n另需确认补丁才可执行测试和外发评审。')
       if(extendWrite.length){
         phase='scope-approval'
-        await ask('例外审批：仅增加写入 '+extendWrite[0]+'。其余范围与禁止项保持不变。\n'+contract+'\n输入 SHA-256 '+hash(piInput))
+        await ask('例外审批：仅增加写入 '+extendWrite[0]+'。其余范围与禁止项保持不变。\n'+contract+'\n'+
+          (skipPi?'本地确定性修改摘要 '+localPlan.digest:'输入 SHA-256 '+hash(piInput)))
       }
       await local.checkDrift(a,baseline,test,signal)
-      check(read(join(dir,'pi-input.txt'))===piInput,'Changed approved inputs')
+      if(skipPi)check(read(join(dir,'local-edits.json'))&&hash(localPlan.patch)===localPlan.digest,'Changed approved local edits')
+      else check(read(join(dir,'pi-input.txt'))===piInput,'Changed approved inputs')
       verifyInputs(initial)
       ticket=openTicket(a,run,baseline.base,test,contract)
       approvedTicket=hash(fs.readFileSync(ticket))
@@ -346,7 +391,12 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     let proposed,developmentDigest
     if(resume?.edits?.length)proposed=resume.edits
     else if(resume&&!resume.unsent)throw Error('Pi result missing. File the original candidate before continuing.')
-    else{
+    else if(skipPi&&!resume){
+      phase='local-edit'
+      verifyInputs(initial)
+      proposed=a.localEdits
+      log('local-edit',{digest:localPlan.digest,skippedPi:true})
+    }else{
       phase='pi'
       await local.checkDrift(a,baseline,test,signal)
       verifyInputs(initial)
@@ -453,9 +503,10 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     if(!repair&&resume?.parent&&digest!==resume.parent&&!resume.original)formalReworks++
     record('candidate.patch',patch)
     log('candidate-frozen',{digest,parent:resume?.parent,protectedTests:protectedDigest})
-    check(usage.pi>0,'Missing Pi usage')
+    if(!skipPi)check(usage.pi>0,'Missing Pi usage')
+    else check(!localPlan||digest===localPlan.digest,'Local edit candidate changed')
     phase='review-budget'
-    if(!resume?.ptcSettled)admit(ledger,'ptc',estimate(patch+material+contract,policy.ptc.estimateOutput))
+    if(!resume?.ptcSettled)admit(ledger,'ptc',estimate(patch+ptcMaterial+contract,policy.ptc.estimateOutput))
     phase='code-approval'
     if(!resume||resume.unsent&&policy.rework)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
       '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
@@ -503,7 +554,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       return deliver(a,gate,signal,origin,ops,{run,attempt,dir:inside(paths[0],'resume-'+attempt),history:paths,
         ticket,ticketHash:saved.ticketHash,specHash:approvedSpec,policy,source:dir,basis,base:baseline.base,initial,trusted,locked,
         baseline:summary.baseline,baselineLog:read(inside(dir,'baseline.log')),approval:{...binding,seal:hash(JSON.stringify(binding))},
-        original:{version,contract},native:true,unsent:true,repair:out,piInput:prompt,parent:digest,spent:usage,
+        original:{version,contract},routing,native:true,unsent:true,repair:out,piInput:prompt,parent:digest,spent:usage,
         selfTestRounds,formalReworks})
     }
     try{
@@ -559,6 +610,10 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       await guard(greenDigest)
       const current=canRevise()
       if(!current.stalled)return revise(report)
+      if(routing?.optional?.codex===false&&routing.optional.code==='budget'){
+        log('analysis-skipped',{reason:'Trimmed by routing budget: optional Codex analysis'})
+        return revise(report)
+      }
       phase='codex'
       const decision=await analyzeFailure(ledger,paths.flatMap(events),
         {report,code:excerptForAnalysis,failureHash:proofs.get('failure.json')},ops.analyze,record)
@@ -575,7 +630,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     record('verification.json',{...evidence,greenDigest})
     const verified=proofs.get('verification.json')
     phase='ptc'
-    const packet=clean(reviewRequest(contract,material,patch,digest,summary,verified,recheck))
+    const packet=clean(reviewRequest(contract,ptcMaterial,patch,digest,summary,verified,recheck))
     check(packet.length<90000,'PTC packet too large')
     record('review-input.txt',packet)
     if(resume?.reviewText){

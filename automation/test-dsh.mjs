@@ -16,9 +16,10 @@ import {runPiCli} from './pi-cli.mjs'
 const work=fs.mkdtempSync(join(runtime,'temp','fixture-'))
 const conf=join(runtime,'state/review/profiles/paes-ptc-once')
 const abs=here.replaceAll('\\','/')
+const upstreamMarkers=['UNRELATED_SKILL_MARKER_4d1','DUPLICATE_HISTORY_MARKER_9a2','OTHER_PROJECT_SAMPLE_7c3','sk-'+'z'.repeat(24)]
 async function exercise(request,gate,signal,origin,scenario,review,pi){
   const agentDir=fs.mkdtempSync(join(work,'pi-provider-'))
-  const fixture=await offlinePi(agentDir,request,scenario)
+  const fixture=await offlinePi(agentDir,request,scenario,upstreamMarkers)
   let formal=0,sessions=0,file
   const checkRemoved=async dir=>{
     const dev=JSON.parse(read(join(dir,'development.json')))
@@ -87,6 +88,7 @@ async function launch(mode,prompt,scenario){
     console.log('Native DSH request',origin)
     try{
       sample=await exercise(a,gate,signal,{...origin,simulation:true},scenario,async packet=>{
+        for(const marker of upstreamMarkers)assert(!packet.includes(marker),'Upstream marker leaked to PTC request')
         const input=JSON.parse(packet.split('\n').at(-1))
         const {state:s}=inspect(a.slug,origin)
         assert.equal(hash(read(join(s.dir,'verification.json'))),input.evidence_sha256)
@@ -112,7 +114,7 @@ async function launch(mode,prompt,scenario){
 }
 console.log('Unbilled demo only',work)
 {
-  const root=await launch('root','OFFLINE DEMO ONLY','analysis')
+  const root=await launch('root',['OFFLINE DEMO ONLY',...upstreamMarkers].join(' '),'analysis')
   assert.equal(root.code,0)
   const {result:r,requests,repair,analysis}=root.sample
   const {state:s,path,all}=inspect(r.run,r.origin)
@@ -124,6 +126,9 @@ console.log('Unbilled demo only',work)
   const problem=analysis[0]
   assert.deepEqual(problem,{contract:{file:'scale.py',target:'scale',assertion:'self.assertEqual(scale(7, 0), 0)'},
     code:read(join(path[1],'code/scale.py')).trim(),failure:failed.feedback})
+  for(const marker of upstreamMarkers)assert(!JSON.stringify(problem).includes(marker),'Upstream marker leaked to analysis')
+  assert.equal(r.routing.level,'L2')
+  assert(root.out.includes('fixture-ok'))
   const advice=JSON.parse(repair)
   assert.equal(advice.parent,failed.digest)
   assert.equal(advice.advice,'Remove the development marker dependency; multiply all inputs.')

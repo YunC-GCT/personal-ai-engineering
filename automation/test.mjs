@@ -664,6 +664,221 @@ function withLimits(a,limits){
     session:origin.session,until:Date.now()+120000,...limits}),{flag:'wx'})
   return a
 }
+
+const localEditsFor=a=>{
+  const file='tests/test_'+a.slug.replaceAll('-','_')+'.py'
+  return [
+    {path:'scale.py',before:'return value if not factor else value * factor',after:'return value * factor'},
+    {path:file,before:'',after:'import unittest\nfrom scale import scale\n\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'}
+  ]
+}
+
+test('routing-gate: L0-L4 select visible routes, reasons, accounts and minimal role inputs',async()=>{
+  // L0 local query/discussion: no ticket, no model call and no gate.
+  const zero={...demo(),intent:'discuss'}
+  let zeroGate=0,zeroCalls=0
+  const l0=await run(zero,async()=>{zeroGate++;return true},{implement:()=>{zeroCalls++;return assert.fail('Pi')},review:()=>{zeroCalls++;return assert.fail('PTC')}})
+  assert.equal(l0.status,'DISCUSSION')
+  assert.equal(l0.ticket,undefined)
+  assert.equal(l0.routing.level,'L0')
+  assert.equal(l0.routing.path,'local')
+  assert.deepEqual([zeroGate,zeroCalls],[0,0])
+  assert.equal(inspect(l0.run,origin).state.route.level,'L0')
+  assert.match(statusText(l0.run,origin),/风险选路 L0 .*本地完成/)
+  assert(!fs.existsSync(join(l0.dir,'pi-input.txt')))
+  assert(!fs.existsSync(join(l0.dir,'review-input.txt')))
+
+  // L1 exact local edit skips Pi but still runs formal tests and independent PTC.
+  const a1={...demo(),risk:'L1'}
+  a1.localEdits=localEditsFor(a1)
+  let pi1=0,ptc1=0
+  const reasons1=[],packets1=[]
+  const l1=await run(a1,async reason=>{reasons1.push(reason);return true},{...mockOps(),
+    implement:()=>{pi1++;return assert.fail('L1 must skip Pi')},review:async packet=>{
+      ptc1++;packets1.push(JSON.parse(packet.split('\n').at(-1)));return fakeReview(packet)}})
+  assert.equal(l1.status,'WAIT_FINAL_APPROVAL',l1.detail)
+  assert.equal(l1.routing.level,'L1')
+  assert.equal(l1.routing.skipPi,true)
+  assert.equal(l1.routing.path,'local-edit')
+  assert.deepEqual([pi1,ptc1],[0,1])
+  assert.match(reasons1[0],/风险选路 L1 · .*跳过 Pi/)
+  assert.match(statusText(l1.run,origin),/风险选路 L1/)
+  assert.match(statusText(l1.run,origin),/预留 Pi 0 · PTC 储备 6000/)
+  const l1state=inspect(l1.run,origin)
+  assert.equal(l1state.state.proof,true)
+  assert.equal(l1state.state.usage.pi,0)
+  assert.equal(l1state.state.usage.ptc,234)
+  assert.equal(l1state.state.route.level,'L1')
+  assert(fs.existsSync(join(l1.dir,'local-edits.json')))
+  assert(packets1[0].patch.includes('return value * factor'))
+
+  // L2 single-module change uses Pi, formal acceptance and risk review with only needed materials.
+  const a2={...demo(),risk:'L2'}
+  const prompts=[],packets=[]
+  const r2=await run(a2,async()=>true,{...mockOps(),implement:async prompt=>{
+    prompts.push(prompt);return fakePi(prompt)
+  },review:async packet=>{
+    packets.push(JSON.parse(packet.split('\n').at(-1)));return fakeReview(packet)
+  }})
+  assert.equal(r2.status,'WAIT_FINAL_APPROVAL',r2.detail)
+  assert.equal(r2.routing.level,'L2')
+  assert.equal(r2.routing.required.formalTests,true)
+  assert.equal(r2.routing.required.ptc,true)
+  assert.deepEqual(r2.routing.accounts.map(x=>[x.role,x.account,x.authorized,x.pool]),
+    [['pi','openai-codex',true,'openai-codex'],['ptc','deepseek-account',true,'deepseek-account']])
+  assert.match(prompts[0],/def scale\(value, factor\):/)
+  assert.match(packets[0].patch,/return value if not factor else value \* factor/)
+  assert.equal(typeof packets[0].evidence_sha256,'string')
+  assert.equal(typeof packets[0].observations.green.exit,'number')
+
+  // L3 multi-file contract change mandates PTC; the review input carries diff and evidence.
+  const a3={...demo(),risk:'L3',files:['scale.py','offset.py'],context:['scale.py','offset.py','tests/test_scale.py']}
+  let review3=0
+  const r3=await run(a3,async()=>true,{...mockOps(),review:async packet=>{review3++;return fakeReview(packet)}})
+  assert.equal(r3.status,'WAIT_FINAL_APPROVAL',r3.detail)
+  assert.equal(r3.routing.level,'L3')
+  assert.equal(r3.routing.ptcMandatory,true)
+  assert.equal(r3.routing.required.ptc,true)
+  assert.match(r3.routing.reason,/跨模块.*强制独立 PTC/)
+  assert.equal(review3,1)
+  assert.match(statusText(r3.run,origin),/预留 Pi \d+ · PTC 储备 6000/)
+
+  // L4 waits for separate assessment and authorization; no ticket or model call.
+  let l4Gate=0,l4Calls=0
+  const l4=await run({...demo(),risk:'L4'},async()=>{l4Gate++;return true},
+    {implement:()=>{l4Calls++;return assert.fail('Pi')},review:()=>{l4Calls++;return assert.fail('PTC')}})
+  assert.equal(l4.status,'WAIT_AUTHORIZATION')
+  assert.equal(l4.routing.level,'L4')
+  assert.equal(l4.routing.path,'wait-authorization')
+  assert.equal(l4.ticket,undefined)
+  assert.deepEqual([l4Gate,l4Calls],[0,0])
+  const l4state=inspect(l4.run,origin).state
+  assert.equal(l4state.kind,'等待授权')
+  assert.equal(l4state.proof,true)
+  assert.match(statusText(l4.run,origin),/风险选路 L4 .*等待专项评估与授权/)
+  assert.match(statusText(l4.run,origin),/未立票、未派发/)
+  const {classifyRisk,planRoute}=await import('./routing.mjs')
+  assert.equal(classifyRisk({...demo(),intent:'discuss',risk:'L4'}).level,'L4')
+  const routePolicy={reserve:6000,pi:{account:'openai-codex',estimateOutput:3000},
+    ptc:{account:'deepseek-account',estimateOutput:1200},codex:{account:'openai-codex',estimateOutput:500}}
+  const routeTask={...demo(),files:['scale.py'],risk:'L2'}
+  const base={a:routeTask,classification:classifyRisk(routeTask),policy:routePolicy,material:{kept:['scale.py']}}
+  const normalRoute=planRoute({...base,budgetPlan:{pi:3000,headroom:17000}})
+  const tightRoute=planRoute({...base,budgetPlan:{pi:3000,headroom:500}})
+  assert.equal(normalRoute.optional.codex,true)
+  assert.equal(tightRoute.optional.codex,false)
+  assert.equal(tightRoute.optional.code,'budget')
+  assert(tightRoute.trimmed.some(x=>x.item==='Codex 分析'&&x.reason.includes('预算趋紧')))
+  assert.deepEqual(normalRoute.required,tightRoute.required)
+  console.log('ROUTE levels',l0.run,l1.run,r2.run,r3.run,l4.run)
+})
+
+test('routing-gate: upstream markers are excluded, redundant excerpts trimmed, and tight budget drops only optional materials',async()=>{
+  const markers=['UNRELATED_SKILL_MARKER_4d1','DUPLICATE_HISTORY_MARKER_9a2','OTHER_PROJECT_SAMPLE_7c3','sk-'+'x'.repeat(24)]
+  for(const k of ['PAES_UPSTREAM_MARKER','PAES_OTHER_PROJECT'])process.env[k]=markers[0]
+  const ops=mockOps()
+  const source=read(join(rootFor('demo'),'scale.py'))
+  // Same task with a redundant overlapping excerpt: the duplicate is recorded and not sent.
+  const a={...demo(),risk:'L2',context:['scale.py','scale.py:1-2','tests/test_scale.py']}
+  const prompts=[],packets=[]
+  const r=await run(a,async()=>true,{...ops,implement:async p=>{prompts.push(p);return fakePi(p)},
+    review:async p=>{packets.push(p);return fakeReview(p)}})
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  assert(r.routing.trimmed.some(x=>x.kind==='material'&&x.item==='scale.py:1-2'))
+  for(const marker of markers){
+    assert(!prompts[0].includes(marker))
+    assert(!packets[0].includes(marker))
+  }
+  assert(prompts[0].includes(source.trim().split('\n')[0]))
+  assert(!r.routing.materials.pi.sources.includes('scale.py:1-2'))
+  assert.equal(prompts[0].split('return value if not factor else value * factor').length-1,1)
+
+  // Same single-module task at a tight cap keeps tests, local evidence and PTC, but drops optional PTC context.
+  const normal={...demo(),risk:'L2'},tight={...demo(),risk:'L2',budget:10000}
+  const packetsN=[],packetsT=[]
+  const rn=await run(normal,async()=>true,{...ops,review:async p=>{packetsN.push(p);return fakeReview(p)}})
+  const rt=await run(tight,async()=>true,{...ops,review:async p=>{packetsT.push(p);return fakeReview(p)}})
+  assert.equal(rn.status,'WAIT_FINAL_APPROVAL',rn.detail)
+  assert.equal(rt.status,'WAIT_FINAL_APPROVAL',rt.detail)
+  assert.equal(rn.routing.materials.ptc.context,true)
+  assert.equal(rt.routing.materials.ptc.context,false)
+  assert.equal(rn.routing.ptcMandatory,rt.routing.ptcMandatory)
+  assert.deepEqual(rn.routing.required,rt.routing.required)
+  assert(rt.routing.trimmed.some(x=>x.kind==='material'&&x.item==='PTC 可选源码摘录'))
+  assert.match(statusText(rt.run,origin),/PTC 可选源码摘录/)
+  const pn=JSON.parse(packetsN[0].split('\n').at(-1)),pt=JSON.parse(packetsT[0].split('\n').at(-1))
+  assert(pn.context.includes('def scale(value, factor):'))
+  assert.equal(pt.context,'')
+  assert.equal(pt.observations.green.exit,0)
+  const vn=JSON.parse(read(join(rn.dir,'verification.json')))
+  const vt=JSON.parse(read(join(rt.dir,'verification.json')))
+  assert.deepEqual(vn.rules,vt.rules)
+  const normalize=(ids,slug)=>ids.map(id=>id.replaceAll(slug,'<slug>').replaceAll(slug.replaceAll('-','_'),'<slug>'))
+  assert.deepEqual(normalize(vn.summary.green.tests,normal.slug),normalize(vt.summary.green.tests,tight.slug))
+  assert.deepEqual(vn.summary.regression.tests,vt.summary.regression.tests)
+  assert.deepEqual([vt.summary.green.exit,vt.summary.regression.exit,vt.summary.probe.exit],[0,0,0])
+
+  // Required material cannot be truncated: a too-small review input limit stops before Pi or ticket.
+  const limited={...demo(),risk:'L3',files:['scale.py','offset.py'],context:['scale.py','offset.py','tests/test_scale.py']}
+  withLimits(limited,{ptc:{maxInput:1}})
+  let calls=0
+  const blocked=await run(limited,async()=>true,{...ops,implement:async()=>{calls++;return assert.fail('Pi')},
+    review:async()=>{calls++;return assert.fail('PTC')}})
+  assert.equal(blocked.status,'BLOCKED')
+  assert.match(blocked.detail,/review input limit/)
+  assert.equal(blocked.routing.level,'L3')
+  assert.equal(calls,0)
+  assert.equal(blocked.ticket,undefined)
+  assert.match(statusText(blocked.run,origin),/风险选路 L3/)
+
+  // L1 can adjust to an exhausted Pi account by choosing the pre-approved deterministic local path.
+  const a1={...demo(),risk:'L1'}
+  a1.localEdits=localEditsFor(a1)
+  withLimits(a1,{pi:{steps:0}})
+  let piL1=0
+  const adjusted=await run(a1,async()=>true,{...ops,implement:()=>{piL1++;return assert.fail('Pi')}})
+  assert.equal(adjusted.status,'WAIT_FINAL_APPROVAL',adjusted.detail)
+  assert.equal(piL1,0)
+  assert(adjusted.routing.trimmed.some(x=>x.kind==='call'&&x.reason.includes('不可用')))
+  assert.equal(adjusted.routing.accounts.some(x=>x.role==='pi'),false)
+  assert.equal(adjusted.routing.accounts.find(x=>x.role==='ptc').authorized,true)
+
+  // Unapproved account is refused before any provider call and is visible in the route record.
+  const a4={...demo(),risk:'L2'}
+  withLimits(a4,{ptc:{account:'unapproved'}})
+  let count4=0
+  const denied=await run(a4,async()=>true,{...ops,implement:()=>{count4++;return assert.fail('Pi')},
+    review:()=>{count4++;return assert.fail('PTC')}})
+  assert.equal(denied.status,'BLOCKED')
+  assert.match(denied.detail,/account not approved/)
+  assert.equal(count4,0)
+  assert.equal(denied.routing.accounts.find(x=>x.role==='ptc').authorized,false)
+  assert.match(statusText(denied.run,origin),/ptc=unapproved（未获批）/)
+
+  // Shared quota is reserved once for Pi and PTC; insufficient shared review resource blocks before Pi.
+  const shared={...demo(),risk:'L2'}
+  withLimits(shared,{pi:{pool:'shared'},ptc:{pool:'shared'},pools:{shared:20000},windows:{shared:'w1'}})
+  const rs=await run(shared,async()=>true,{...ops,review:async p=>fakeReview(p)})
+  assert.equal(rs.status,'WAIT_FINAL_APPROVAL',rs.detail)
+  assert.equal(rs.routing.accounts.find(x=>x.role==='pi').pool,'shared')
+  assert.equal(rs.routing.accounts.find(x=>x.role==='ptc').pool,'shared')
+  const settled=inspect(rs.run,origin)
+  assert.equal(settled.state.usage.total,357)
+  assert.equal(settled.state.usage.requests.filter(r=>r.role==='pi').length,1)
+  assert.equal(settled.state.usage.requests.filter(r=>r.role==='ptc').length,1)
+  const scarce={...demo(),risk:'L3',files:['scale.py','offset.py'],context:['scale.py','offset.py','tests/test_scale.py']}
+  withLimits(scarce,{pi:{pool:'shared'},ptc:{pool:'shared'},pools:{shared:7000}})
+  let scarceCalls=0
+  const blockedShared=await run(scarce,async()=>true,{...ops,implement:()=>{scarceCalls++;return assert.fail('Pi')},
+    review:()=>{scarceCalls++;return assert.fail('PTC')}})
+  assert.equal(blockedShared.status,'BLOCKED')
+  assert.match(blockedShared.detail,/Shared period limit/)
+  assert.equal(scarceCalls,0)
+  assert.equal(blockedShared.routing.level,'L3')
+  assert.equal(blockedShared.routing.required.ptc,true)
+  console.log('ROUTE materials',r.run,rn.run,rt.run,blocked.run,adjusted.run,denied.run,rs.run,blockedShared.run)
+  for(const k of ['PAES_UPSTREAM_MARKER','PAES_OTHER_PROJECT'])delete process.env[k]
+})
 test('dispatch limits survive status replay and stop at the first boundary before provider calls',async()=>{
   for(const [limits,reason] of [
     [{pi:{maxInput:2,maxOutput:1}},/input limit/],

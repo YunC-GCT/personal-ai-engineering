@@ -29,7 +29,8 @@ export function apply(ctx){
       return 'allowed-once'
     }
     if(!scope||req.toolName!=='paes_delivery'||req.callId!=='fixture-call')return 'rejected'
-    if(++approvals===1 && req.reason.includes('demo / '+task.slug))return 'allowed-once'
+    if(++approvals===1 && req.reason.includes('demo / '+task.slug)&&
+      req.reason.includes('风险选路 L2')&&req.reason.includes('openai-codex')&&req.reason.includes('deepseek-account'))return 'allowed-once'
     const digest=req.reason.match(/SHA-256 ([a-f0-9]{64})\n/)?.[1]
     if(approvals>=2&&approvals<=expectedApprovals&&digest&&req.reason.includes('tests/test_'+task.slug.replace('-','_')+'.py')){
       process.stderr.write('FIXTURE PATCH '+digest+'\n')
@@ -65,7 +66,9 @@ export function apply(ctx){
           const query=()=>handlers.get('paes-status')({agent,rawInput:task.slug,commandId:'cmd-status',signal:new AbortController().signal})
           const status=await query()
           const total=analysis?1215:review?766:rework?759:513
-          check(status.kind==='success'&&status.text.includes(`累计 ${total} / 30000`)&&
+          check(status.kind==='success'&&status.text.includes('风险选路 L2')&&
+            status.text.includes('pi=openai-codex')&&status.text.includes('ptc=deepseek-account')&&
+            status.text.includes(`累计 ${total} / 30000`)&&
             status.text.includes(`在途 0 · 必要储备 0 · 新工作可用 ${30000-total}`)&&
             status.text.includes(`开发自测 ${analysis?3:2} 轮 · 正式返工 ${analysis?2:rework?1:0} 次`)&&status.text.includes('WAIT_FINAL_APPROVAL')&&
             (await query()).text===status.text,'Read-only command failed')

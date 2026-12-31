@@ -6,7 +6,7 @@ import {join} from 'node:path'
 import {randomInt} from 'node:crypto'
 import {clean,hash,save} from './projects.mjs'
 
-export async function offlinePi(agentDir, request, scenario='pass') {
+export async function offlinePi(agentDir, request, scenario='pass', markers=[]) {
   const provider='fixture', model='fixture-chat'
   const test='tests/test_'+request.slug.replaceAll('-','_')+'.py'
   const wrong=randomInt(20,90), marker='paes-development-only'
@@ -27,6 +27,7 @@ export async function offlinePi(agentDir, request, scenario='pass') {
       const chunks=[]
       for await(const chunk of req)chunks.push(chunk)
       const input=JSON.parse(Buffer.concat(chunks))
+      for(const marker of markers)assert(!JSON.stringify(input).includes(marker),'Upstream marker leaked to Pi/analysis request')
       if(req.url==='/analyze'){
         assert(analyze&&req.method==='POST'&&!req.headers.authorization)
         analysis.push(input)

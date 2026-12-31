@@ -9,6 +9,7 @@ import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mj
 import * as local from './adapters.mjs'
 import {idPattern,hex,safeFile,verifiedFile} from './evidence.mjs'
 import {count,bill,usageRows,events,receiptOf,unsentNames} from './usage.mjs'
+import {routeText,contextualMaterial} from './routing.mjs'
 
 const json=p=>JSON.parse(read(p))
 const get=(dir,name)=>json(inside(dir,name))
@@ -40,7 +41,7 @@ function proofIssue(dir,basis){
     const c=get(dir,'contract.json'),r=get(dir,'result.json')
     // Early archives predate event hashes. Never extend this exception to versioned contracts.
     if(c.version)required.push('events.jsonl')
-    if(r.status!=='DISCUSSION')required.push('baseline.json')
+    if(!['DISCUSSION','WAIT_AUTHORIZATION'].includes(r.status))required.push('baseline.json')
     if(r.failure){
       file='failure.json'
       required.push(file)
@@ -194,7 +195,8 @@ export function inspect(ref,origin,active=false) {
     native:c.native,selfTestRounds:result?.selfTestRounds??all.filter(e=>e.step==='self-test').length,
     formalReworks:result?.formalReworks??reworkProgress(all).count,lastSelfTest:all.findLast(e=>e.step==='self-test'),
     proof,dir:current,ticket,digest:result?.digest,candidate,merged:false,ptcSent,reviewed:!!currentReview,
-    analysis,returned,reviewCount:reviews.length,decision:all.findLast(e=>e.step==='review-decided'&&e.digest===candidate)}
+    analysis,returned,reviewCount:reviews.length,decision:all.findLast(e=>e.step==='review-decided'&&e.digest===candidate),
+    route:result?.routing??c.routing??null}
   if(status==='WAIT_FINAL_APPROVAL'){
     const issue=settlementIssue(usage,policy)
     if(issue){state.status='BLOCKED';state.detail=issue}
@@ -208,6 +210,7 @@ export function inspect(ref,origin,active=false) {
   const interrupted=(!result||result.status==='REVIEW_UNKNOWN')&&granted&&state.ticket
   const exhausted=usage.remaining!==null&&usage.remaining<=0
   state.kind=proof&&state.status==='WAIT_FINAL_APPROVAL'?'已完成':
+    proof&&state.status==='WAIT_AUTHORIZATION'?'等待授权':
     userStopped?'主动停止':active&&!result?'正在执行':
     pending.length||unknown?'待对账':
     exhausted||expired&&(!state.reviewed||result?.pendingRework)?'已停止':
@@ -215,6 +218,7 @@ export function inspect(ref,origin,active=false) {
     proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED','REVIEW_RETURNED','EXCEPTION_REQUESTED'].includes(state.status)?'已停止':'未确认'
   state.pending=pending
   state.hint=state.kind==='已完成'?'等待最终批准，查询不调用模型':
+    state.kind==='等待授权'?'高风险操作等待专项评估与授权，未立票、未派发':
     state.kind==='主动停止'?(pending.length||unknown?'已停止；用量待对账，对账前不派发':'已停止；明确确认且原授权有效才可恢复'):
     state.kind==='正在执行'?'等待本会话当前操作结束':
     pending.length?'补齐成功回执或缺失结果后仅接续下一步，不自动重发':
@@ -238,6 +242,7 @@ export function statusText(ref,origin,active=false){
       (s.decision?` · 范围 ${s.decision.coverage} · 局限 ${s.decision.limitations}`:'')+' · 同系列模型可能有共同盲点']:[]),
     ...(s.analysis?['Codex 分析 · '+(s.analysis.reason??(s.analysis.scope==='exception'?'仅请求例外审批':
       s.analysis.scope==='current'?'已记录建议，修订仍由 Pi 执行':s.kind==='待对账'?'待对账，不重发':'已派发，不重发'))]:[]),
+    ...(s.route?['风险选路 '+routeText(s.route)]:[]),
     ...usageRows(u),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
     s.digest?'SHA-256 '+s.digest:s.candidate?'最近候选 SHA-256 '+s.candidate:'无已确认补丁',
@@ -344,7 +349,7 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
   const src=rootFor(a.project)
   const policy=budgetPolicy(a,origin,c.policy,{development:c.native})
   check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
-  const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
+  const context=contextualMaterial(a.project,a.context,!!c.routing).material
   const candidateDir=latest.dir
   const verificationDir=candidateDir&&has(candidateDir,'verification.json')?candidateDir:null
   const hasPiDispatch=dispatches.some(x=>x.e.step==='pi-dispatched')
@@ -461,7 +466,7 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
     baselineLog,edits,spent:usage,note:r.note??'原票中断后恢复',approval:details,
     original:reviewed?get(reviewed,'contract.json'):policy.rework?c:undefined,repair,source:dir,basis:binding.basis,
     piInput,ptcSettled,reviewText,reviewed,reviewInput:currentReview?.e.input,
-    interrupted:true,next,unsent:next==='pi'||!!repair}
+    interrupted:true,next,unsent:next==='pi'||!!repair,routing:c.routing??null}
   return {a,patch,details,resume}
 }
 
@@ -516,7 +521,7 @@ export async function prepare(ref,origin,signal){
   const {edits,patch}=planEdits(src,a,test,read(inside(s.dir,'candidate.patch')),r.edits)
   const digest=hash(patch)
   if(digest===s.digest)check(['code-approval','ptc','review-budget'].includes(s.phase),'Failed patch requires a revised candidate')
-  const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
+  const context=contextualMaterial(a.project,a.context,!!c.routing).material
   const estimatedReserve=Math.ceil((patch.length+context.length+c.goal.length)/3)+2400
   check(s.usage.total+estimatedReserve<=accountCap,'Not enough remaining budget for review')
   const policy=budgetPolicy(a,origin,c.policy,{development:c.native})
@@ -531,7 +536,7 @@ export async function prepare(ref,origin,signal){
     original:c.policy?.rework?c:undefined,dir:inside(root,'resume-'+attempt),
     native:c.native,selfTestRounds:s.selfTestRounds,formalReworks:s.formalReworks,
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
-    baseline:baseEvent,baselineLog,edits,spent:s.usage,note:r.note,approval:details,source:s.dir,basis}}
+    baseline:baseEvent,baselineLog,edits,spent:s.usage,note:r.note,approval:details,source:s.dir,basis,routing:c.routing??null}}
 }
 
 function reconcilingPreview(ref,origin,reason){

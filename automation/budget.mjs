@@ -3,6 +3,14 @@ import {check,inside,read,runtime} from './projects.mjs'
 import {count,reviewReserve} from './usage.mjs'
 
 const accounts={pi:'openai-codex',ptc:'deepseek-account',codex:'openai-codex'}
+export const approvedAccounts=Object.freeze({...accounts})
+export const estimateReservation=estimate=>estimate.input+estimate.output
+// Selection only consumes the admission projection; dispatch rechecks the same budget rules.
+export function planHeadroom(usage,piEstimate){
+  const u=usage()
+  const pi=piEstimate?estimateReservation(piEstimate):0
+  return {pi,headroom:(u.available??0)-pi}
+}
 const validName=s=>typeof s==='string'&&/^[a-zA-Z0-9_-]{1,40}$/.test(s)
 function keys(value,allowed){
   check(value&&typeof value==='object'&&!Array.isArray(value)&&
@@ -74,7 +82,7 @@ export const retryPlan=(reason,policy,role,tries)=>{
 // Admission and settlement share the existing event log and read-only billing projection.
 export function admit({usage,policy},role,estimate) {
   const u=usage(),stage=policy[role]
-  const reservation=estimate.input+estimate.output
+  const reservation=estimateReservation(estimate)
   const available=role==='ptc'?u.cap-u.known-u.inFlight:u.available
   check(count(estimate.input)&&count(estimate.output)&&count(reservation),'Unknown request size')
   check(estimate.input<=stage.maxInput,'Request input limit. Reduce context.')
