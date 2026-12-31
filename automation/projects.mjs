@@ -80,6 +80,22 @@ export function manifestDigest(manifest){
 export function snapshotDigest(dir) {
   return manifestDigest(Object.fromEntries(pathsUnder(dir).map(f=>[f,hash(fs.readFileSync(join(dir,f)))])))
 }
+// Full digest of one attempt's own evidence. Sub-attempts (resume-N) are separate evidence
+// units with their own proofs and must not invalidate the parent's basis.
+export function basisDigest(dir) {
+  const files=[]
+  const walk=(d,prefix='')=>{
+    for(const name of fs.readdirSync(d)){
+      if(prefix===''&&/^resume-\d+$/.test(name))continue
+      const rel=prefix?prefix+'/'+name:name
+      const p=inside(dir,rel)
+      if(fs.statSync(p).isDirectory())walk(p,rel)
+      else files.push([rel,hash(fs.readFileSync(p))])
+    }
+  }
+  walk(dir)
+  return manifestDigest(Object.fromEntries(files))
+}
 export function validate(a) {
   const {project,slug,title,goal,files,context,regression,budget,extendWrite=[]}=a
   const allowed=['project','slug','title','goal','files','context','regression','budget','intent','extendWrite','redTest','redAssertion','requiredArtifacts']

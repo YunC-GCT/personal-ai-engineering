@@ -20,6 +20,11 @@ export function turnUsage(role,entries){
 
 const roles={pi:'Pi',ptc:'PTC',codex:'Codex'}
 const label=s=>typeof s==='string'&&/^[\w.-]{1,48}$/.test(s)
+// A dispatch event names the receipt that settles it; older events omit the field.
+export const receiptOf=e=>e.receipt??(e.step.split('-')[0]+'-usage.json')
+// A dispatch whose attempts all failed before sending logs an unsent marker carrying the receipt name.
+// It is neither in flight nor billable, and it authorizes no resend of a real request.
+export const unsentNames=events=>new Set(events.filter(e=>/^(pi|ptc|codex)-unsent$/.test(e.step)).map(receiptOf))
 export function bill(path,records,origin,cap,reserve=reviewReserve){
   const u={root:origin.tokens,cached:origin.cached??null,pi:0,ptc:0,codex:0,cap,
     inFlight:0,unpriced:false,reserve,missing:[],financialGaps:['DSH 订阅/API'],requests:[],periods:[],fees:{},subscriptionUnits:null}
@@ -27,6 +32,7 @@ export function bill(path,records,origin,cap,reserve=reviewReserve){
   let prior=0
   for(const [i,events] of records.entries()){
     const dir=path[i], receipts=new Map(),holds=new Map(),windows=new Map(),metered=new Set()
+    const unsent=unsentNames(events)
     for(const event of events){
       if(event.step==='start'&&count(event.origin?.tokens))prior=Math.max(prior,event.origin.tokens)
       const role=/^(pi|ptc|codex)-dispatched$/.exec(event.step)?.[1]
@@ -36,6 +42,7 @@ export function bill(path,records,origin,cap,reserve=reviewReserve){
         u.missing.push(role+' invalid receipt')
         continue
       }
+      if(unsent.has(name)&&!fs.existsSync(inside(dir,name)))continue
       const identity=JSON.stringify(event)
       if(receipts.has(name)&&receipts.get(name)!==identity)u.missing.push(name+' conflict')
       receipts.set(name,identity)

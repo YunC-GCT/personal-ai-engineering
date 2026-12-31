@@ -9,12 +9,13 @@ PAES 研究如何在普通个人电脑上，用有限的模型额度和资金，
 | [P0 第一批验收记录](docs/research/p0-01-verification.md) | #2、#3、#4 验证了哪些授权、用量和验收行为？ |
 | [P0 第二批验收记录](docs/research/p0-02-verification.md) | #5、#6 在哪里拦截超支，怎样隔离 Pi 工具，哪些行为仍需在线核实？ |
 | [P0 第三批验收记录](docs/research/p0-03-verification.md) | #7 中 Pi 如何依据失败反馈修复，Docker 如何独立验收，触限时留下什么证据？ |
+| [P0 第四批验收记录](docs/research/p0-04-verification.md) | #8 中断后如何核对在途动作、从首个未完成步骤续验，哪些情况仍不自动重发？ |
 | [SIT 原票恢复案例](docs/research/sit-recovery.md) | 为什么 Docker 验收通过后仍不能交付？105,522 Token 是怎样消耗的？ |
 | [现有自动化说明](automation/README.md) | 已安装环境如何发起任务、查状态和续验？ |
 | [架构审计与实施方案](PAES-V1-设计与实施方案.md) | V1 的设计依据、已知问题与历史选择是什么？ |
 | [本机启动与回滚](runtime/dsh-v1/使用与回滚.md) | 已部署的 DSH 环境有哪些入口和回滚步骤？ |
 
-**基线与计划分开记录。** [首个代码快照](https://github.com/YunC-GCT/personal-ai-engineering/tree/80416fd8c5a92df08b8fdefdd008d636a5de5a15)保留早期适配层。系统已实现自动立票、Pi 单轮提案、Docker 验收、独立评审和部分同票恢复。已用离线提供方验证 Pi CLI 在隔离 demo 内自测并修复。正式验收失败后的自动返工、退回后复审与受限 Git 交付仍待实现。设计决策不会自行改变正在执行的工单权限。
+**基线与计划分开记录。** [首个代码快照](https://github.com/YunC-GCT/personal-ai-engineering/tree/80416fd8c5a92df08b8fdefdd008d636a5de5a15)保留早期适配层。系统已实现自动立票、Pi 单轮提案、Docker 验收、独立评审，以及按中断时点核对在途动作后从原票首个未完成步骤续验。已用离线提供方验证 Pi CLI 在隔离 demo 内自测并修复。正式验收失败后的自动返工、退回后复审与受限 Git 交付仍待实现。设计决策不会自行改变正在执行的工单权限。
 
 **仓库边界。** Git 保存研究文档、PAES 适配代码、示例测试和容器定义。运行环境、账号、记忆、原始日志、业务仓库副本及候选补丁保留在本机。克隆仓库可审阅研究与源码，直接运行仍依赖本机的 DSH 安装、路径及 Docker 镜像。历史文档中指向这些本机材料的链接仅在原工作区有效。
 

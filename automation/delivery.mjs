@@ -2,16 +2,14 @@
 import fs from 'node:fs'
 import {join,dirname} from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest} from './projects.mjs'
+import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest,basisDigest} from './projects.mjs'
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.mjs'
 export {scanTests}
 import {develop} from './development.mjs'
 import {bill,events} from './usage.mjs'
-import {admit,dispatch,budgetPolicy,openDispatch} from './budget.mjs'
-import {runPiCli} from './pi-cli.mjs'
+import {admit,dispatch,budgetPolicy,openDispatch,retryPlan} from './budget.mjs'
+import {standardOps} from './ops.mjs'
 import * as local from './adapters.mjs'
-
-const standardOps={...local,piSession:runPiCli}
 
 export function ticketLocation(a) {
   const root=rootFor(a.project)
@@ -48,7 +46,7 @@ function spec(a,test,base,run,version,native) {
     '必验产物（相对容器 /tmp） '+(a.requiredArtifacts?.join(', ')||'无')+'。',
     'Linux Docker 离线验收。红绿测试与既有回归 '+a.regression.join(', ')+'。不允许跳过必测项。',
     'Pi 使用 openai-codex/gpt-6.2-sol，'+(native?'一次开发会话内按限额逐轮派发':'只派发一次')+
-      '；PTC 使用 deepseek-account/deepseek-flash，最多一次。软目标 '+a.budget+' Token，按量费用未定。无自动重试。',
+      '；PTC 使用 deepseek-account/deepseek-flash，最多一次。软目标 '+a.budget+' Token，按量费用未定。仅对已知无副作用且未发出的启动失败按预算配置重试，其余不自动重发。',
     '非目标与保护项：禁止改写原仓源码、既有测试、审批与证据，禁止合并、推送、硬件或依赖安装。',
     '交付目标 '+a.project+' / '+a.slug+' 仅生成本地候选并等待最终批准。运行编号 '+run].join('\n')
 }
@@ -98,7 +96,13 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
   const dir=resume?.dir??inside(runtime,'workspace/deliveries/'+run)
   const code=join(dir,'code'), checks=join(dir,'checks')
   fs.mkdirSync(dirname(dir),{recursive:true})
-  fs.mkdirSync(dir)
+  if(resume?.basis)check(basisDigest(resume.source)===resume.basis,'Original evidence changed since preview')
+  try{fs.mkdirSync(dir)}
+  catch(error){
+    if(resume&&error?.code==='EEXIST')
+      throw Error('Continuation already claimed by another approved resume. Inspect the latest attempt first.')
+    throw error
+  }
   fs.mkdirSync(code);fs.mkdirSync(checks)
   let phase='prepare',ticket,digest,review,baseline,approvedTicket,approvedSpec
   let selfTestRounds=resume?.selfTestRounds??0, formalReworks=resume?.formalReworks??0
@@ -118,7 +122,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
         hash(fs.readFileSync(inside(base,'spec.md')))===approvedSpec
     }catch{return false}
   }
-  const usage={root:origin.tokens??null,cacheRead:origin.cached??null,pi:resume?.pi??null,ptc:null,fees:null,softTarget:a.budget}
+  const usage={root:origin.tokens??null,cacheRead:origin.cached??null,pi:resume?.pi??null,ptc:resume?.ptc??null,fees:null,softTarget:a.budget}
   let journal=''
   const log=(step,data={})=>{
     const path=inside(dir,'events.jsonl')
@@ -204,16 +208,20 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     check(!fixedDriver||origin.simulation===true,'Fixed development driver requires an offline ticket')
     const fullDemo=a.project==='demo'&&a.context.every(f=>!f.includes(':'))&&
       a.regression.every(id=>a.context.includes(id.split('.').slice(0,2).join('/')+'.py'))
-    native=!resume&&fullDemo&&typeof ops.piSession==='function'&&(!origin.simulation||ops!==standardOps)
+    // A continuation only enters the native development session when it still has to dispatch Pi.
+    native=(!resume||(!!resume.native&&!!resume.unsent))&&fullDemo&&typeof ops.piSession==='function'&&
+      (!origin.simulation||ops!==standardOps)
     const development=native||fixedDriver
     const policy=resume?.policy??budgetPolicy(a,origin,undefined,{development:native})
     const version=hash(JSON.stringify({development,native,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
     const scope='断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。'
     const toolScope=native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope:
       fixedDriver?'\n离线 Pi SDK 工具使用 Shell 自测。'+scope:''
-    const contract=spec(a,test,baseline.base,run,version,native)+toolScope+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
-    record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
-    const piInput=resume?'':development?clean(contract+(native?'\nRun self_test on '+test+' and act on the actual result. After it passes, finish without changing files.':'')+'\n'+material):clean(piRequest(contract,material,test))
+    const contract=spec(a,test,baseline.base,run,version,native)+toolScope+(resume?
+      '\n本票续验 '+resume.attempt+(resume.edits?.length?'，复用已有 Pi 候选，禁止重派。':'，继续原票未完成的 Pi 派发。')+resume.note:'')
+    const piInput=resume?.piInput??(resume?'':development?clean(contract+(native?'\nRun self_test on '+test+' and act on the actual result. After it passes, finish without changing files.':'')+'\n'+material):clean(piRequest(contract,material,test)))
+    record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,
+      piInput:hash(piInput),contract})
     const paths=[...(resume?.history??[]),dir]
     const ledger={policy,signal,usage:()=>bill(paths,paths.map(events),origin,a.budget,policy.reserve),
       log,record:(name,meta)=>{
@@ -286,14 +294,15 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       return seen
     }
     let regression
-    if(resume){
+    if(resume?.baseline){
       regression=resume.baseline.tests
       summary.baseline={source:'reused',exit:0,tests:regression,sha256:resume.baseline.sha256}
       record('baseline.log',resume.baselineLog)
       log('baseline-reused',summary.baseline)
     }else regression=await tests('baseline',a.regression,initial)
     let proposed,developmentDigest
-    if(resume)proposed=resume.edits
+    if(resume?.edits?.length)proposed=resume.edits
+    else if(resume&&!resume.unsent)throw Error('Pi result missing. File the original candidate before continuing.')
     else{
       phase='pi'
       await local.checkDrift(a,baseline,test,signal)
@@ -317,23 +326,43 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
         const developmentSignal=AbortSignal.any([signal,timeout.signal].filter(Boolean))
         const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:developmentSignal,native,progress},
           async(call,_test,active)=>{
+            let tries=0,result
             try{
-              const result=await ops.piSession({prompt:piInput,signal:active,call,
-                authorize(input,digest){
-                  active.throwIfAborted()
-                  verifyInputs(initial)
-                  // One deadline for the entire loop, including tools between provider receipts.
-                  if(!turn){
-                    expires=performance.now()+ms
-                    timer=setTimeout(()=>timeout.abort(Error(limit)),ms)
+              for(;;){
+                tries++
+                try{
+                  result=await ops.piSession({prompt:piInput,signal:active,call,
+                    authorize(input,digest){
+                      active.throwIfAborted()
+                      verifyInputs(initial)
+                      // One deadline for the entire loop, including tools between provider receipts.
+                      if(!turn){
+                        expires=performance.now()+ms
+                        timer=setTimeout(()=>timeout.abort(Error(limit)),ms)
+                      }
+                      check(performance.now()<expires,limit)
+                      check(turn<policy.pi.steps,'Agent step limit. Seek approval.')
+                      pending=openDispatch(ledger,'pi',{input,output:policy.pi.estimateOutput},
+                        {receipt:'pi-usage-'+(turn+1)+'.json',input:digest})
+                      turn++
+                    },
+                    settle:result=>pending.settle(result)})
+                  // A spawn failure resolves as an invalid receipt; restart only if nothing was sent.
+                  if(result.valid===false&&turn===0&&retryPlan(result.reason,policy,'pi',tries)==='retry'){
+                    log('pi-retry',{attempt:tries})
+                    active.throwIfAborted()
+                    continue
                   }
-                  check(performance.now()<expires,limit)
-                  check(turn<policy.pi.steps,'Agent step limit. Seek approval.')
-                  pending=openDispatch(ledger,'pi',{input,output:policy.pi.estimateOutput},
-                    {receipt:'pi-usage-'+(turn+1)+'.json',input:digest})
-                  turn++
-                },
-                settle:result=>pending.settle(result)})
+                  break
+                }catch(error){
+                  if(turn===0&&retryPlan(error,policy,'pi',tries)==='retry'){
+                    log('pi-retry',{attempt:tries})
+                    active.throwIfAborted()
+                    continue
+                  }
+                  throw error
+                }
+              }
               if(performance.now()>=expires)return {valid:false,reason:limit}
               return result
             }finally{clearTimeout(timer)}
@@ -364,14 +393,14 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     digest=hash(patch)
     if(development)check(developmentDigest===digest,'Development candidate changed')
     if(resume){
-      check(digest===resume.approval.digest,'Continuation patch changed')
-      if(digest!==resume.parent)formalReworks++
+      if(resume.approval.digest)check(digest===resume.approval.digest,'Continuation patch changed')
+      if(resume.parent&&digest!==resume.parent)formalReworks++
     }
     record('candidate.patch',patch)
     await local.patchCheck(code,patch,signal)
     check(usage.pi>0,'Missing Pi usage')
     phase='review-budget'
-    admit(ledger,'ptc',estimate(patch+material+contract,policy.ptc.estimateOutput))
+    if(!resume?.ptcSettled)admit(ledger,'ptc',estimate(patch+material+contract,policy.ptc.estimateOutput))
     phase='code-approval'
     if(!resume)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
       '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
@@ -417,9 +446,14 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     const packet=clean(reviewRequest(contract,material,patch,digest,summary))
     check(packet.length<90000,'PTC packet too large')
     record('review-input.txt',packet)
-    const answer=await dispatch(ledger,'ptc',estimate(packet,policy.ptc.estimateOutput),active=>ops.review(packet,active),{digest,input:hash(packet)})
-    check(answer.valid && answer.meta.session!==origin.session,'Review failed or session not independent')
-    review=judge(answer.text,digest)
+    if(resume?.reviewText){
+      check(usage.ptc>0,'Stored review receipt missing its usage. Reconcile first.')
+      review=judge(resume.reviewText,digest)
+    }else{
+      const answer=await dispatch(ledger,'ptc',estimate(packet,policy.ptc.estimateOutput),active=>ops.review(packet,active),{digest,input:hash(packet)})
+      check(answer.valid && answer.meta.session!==origin.session,'Review failed or session not independent')
+      review=judge(answer.text,digest)
+    }
     record('review.json',review)
     await guard(greenDigest)
     check(usage.ptc>0,'Usage unavailable or budget exceeded. No further dispatch.')
@@ -428,6 +462,11 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     phase='human-delivery'
     return finish('WAIT_FINAL_APPROVAL','Tests and PTC passed. No source repository changes or merge.')
   } catch(e) {
+    if(signal?.aborted){
+      // A user stop persists: no result, no hashes, no automatic continuation.
+      try{log('user-stopped',{phase})}catch{}
+      throw signal.reason??e
+    }
     const msg=String(e.message??'Unknown error').slice(0,250)
     const safe=/^[a-zA-Z0-9 ,.:;_()/-]+$/.test(msg)?msg:'Stopped; verify local evidence'
     return formalFailed&&(native||resume?.native)?finish('FORMAL_FAILED','Formal verification failed: '+safe):finish('BLOCKED',safe)

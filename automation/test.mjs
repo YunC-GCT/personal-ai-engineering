@@ -1,24 +1,17 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import fs from 'node:fs'
+import {fork} from 'node:child_process'
 import {join} from 'node:path'
-import {demo,fakePi} from './fixture.mjs'
+import {demo,fakePi,fakeReview} from './fixture.mjs'
 import {deliver,judge,scanTests} from './delivery.mjs'
-import {validate,read,inside,rootFor,clean,hash,applyEdits,runtime} from './projects.mjs'
+import {retryPlan,transientFault} from './budget.mjs'
+import {validate,read,inside,rootFor,clean,hash,applyEdits,runtime,save} from './projects.mjs'
 import * as local from './adapters.mjs'
 import {inspect,statusText,prepare,resumeCommand} from './recovery.mjs'
 
 const origin={session:'isolated-offline-test',tokens:0,simulation:true}
 const run=(a,approve,ops)=>deliver(a,approve,new AbortController().signal,origin,ops)
-const fakeReview=async input=>{
-  const material=JSON.parse(input.split('\n').at(-1))
-  assert.equal(hash(material.patch),material.patch_sha256)
-  const text=JSON.stringify({verdict:'approve',coverage:'offline fixture only',summary:'Simulated review',
-    limitations:'No external model called',findings:[],patch_sha256:material.patch_sha256})
-  const sessionId='offline-simulated-ptc'
-  return local.parseReview({code:0,err:'PAES_METER '+JSON.stringify({session:sessionId,usage:{totalTokens:234}}),
-    out:[{type:'session',sessionId},{type:'final',sessionId,reason:{kind:'completed'},text}].map(e=>JSON.stringify(e)).join('\n')})
-}
 test('reject traversal, credentials, control files, missing review coverage and malformed output',()=>{
   for(const name of ['../main.py','C:/a','\\\\device','con.py','core/file:ads','a/./test'])assert.throws(()=>inside(rootFor('demo'),name))
   assert.throws(()=>clean('Bearer example-string-012345679'))
@@ -58,6 +51,19 @@ test('CRLF input survives patch generation and Git application',async()=>{
   assert.equal(git.code,0)
   assert.equal(out.get('scale.py'),old.replace('return 0','return 1'))
   for(const [file,text] of out)assert.equal(read(join(work,file)),text)
+})
+const crashRun=(a,at,seal)=>new Promise((resolve,reject)=>{
+  const child=fork(new URL('./test-crash.mjs',import.meta.url),[a.slug,at,seal??''],
+    {windowsHide:true,stdio:['ignore','ignore','inherit','ipc']})
+  let killed=false
+  const timer=setTimeout(()=>{child.kill();reject(Error('Crash worker timed out'))},45000)
+  child.on('error',reject)
+  child.on('message',()=>{killed=true;clearTimeout(timer);child.kill()})
+  child.on('close',code=>{
+    clearTimeout(timer)
+    if(killed)resolve()
+    else reject(Error('Crash worker exited cleanly before the interruption point'))
+  })
 })
 const mockOps=()=>({
   checkLocal:async()=>({mock:true,imageTest:local.testImage,compose:local.testPolicy}),implement:fakePi,review:fakeReview,
@@ -1055,4 +1061,335 @@ test('whole development lifetime is visible through the dispatch boundary',inDoc
   assert.equal(r.status,'BLOCKED')
   assert.match(statusText(r.run,origin),/Development workspace time limit/)
   assert.equal(inspect(r.run,origin).state.ptcSent,false)
+})
+const crashOrigin={session:'crash-offline',tokens:0,simulation:true}
+
+test('crashes before dispatch, without a receipt and with an unwritten result all reconcile and resume once',async()=>{
+  const signal=new AbortController().signal
+  // (1) interrupted before the request was sent: approve, then die in preflight.
+  const s1=demo()
+  await crashRun(s1,'preflight')
+  {
+    const {state:s,all}=inspect(s1.slug,crashOrigin)
+    assert.equal(s.status,'UNCONFIRMED')
+    assert.equal(s.kind,'可以续跑')
+    assert.deepEqual(s.pending,[])
+    assert.equal(all.some(e=>e.step==='pi-dispatched'),false)
+    const text=statusText(s1.slug,crashOrigin)
+    assert.match(text,/状态 可以续跑 · 继续条件 确认后可继续未发送或未完成的动作/)
+    assert.match(text,/待核对动作 无/)
+    let calls=0
+    const preview=await resumeCommand({ref:s1.slug},crashOrigin,signal,
+      {verify:()=>{calls++;return assert.fail('preview ran tests')},
+       implement:()=>{calls++;return assert.fail('preview called Pi')},
+       review:()=>{calls++;return assert.fail('preview called PTC')}})
+    assert.equal(calls,0,'Query and preview must add zero model requests')
+    assert.match(preview,/原票 .*最近确认步骤 ticket/)
+    assert.match(preview,/继续原票未发送的 Pi 派发/)
+    assert.match(preview,/用量 已用 0 \/ 30000 Token/)
+    let pi=0,ptc=0
+    const after=await resumeCommand({ref:s1.slug,seal:preview.split(' ').at(-1)},crashOrigin,signal,
+      {...mockOps(),implement:async p=>{pi++;return fakePi(p)},review:async p=>{ptc++;return fakeReview(p)}})
+    assert.match(after,/WAIT_FINAL_APPROVAL/)
+    assert.deepEqual([pi,ptc],[1,1],'The confirmed unsent action continues as the first and only dispatch')
+    const done=inspect(s1.slug,crashOrigin)
+    assert.equal(done.state.kind,'已完成')
+    assert.equal(done.state.proof,true)
+    assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
+    assert.equal(done.all.filter(e=>e.step==='baseline-start').length,1,'Unfinished baseline runs once, never repeats')
+    assert.equal(done.all.filter(e=>e.step==='pi-dispatched').length,1)
+    assert.equal(done.all.filter(e=>e.step==='ptc-dispatched').length,1)
+  }
+  // (2) dispatched, receipt never stored: reconciliation refuses auto-resend, filing the receipt continues.
+  const s2=demo()
+  await crashRun(s2,'send')
+  {
+    const {state:s}=inspect(s2.slug,crashOrigin)
+    assert.equal(s.kind,'待对账')
+    assert.match(statusText(s2.slug,crashOrigin),/pi pi-usage\.json 无回执/)
+    let pi=0,ptc=0
+    const blocked=await resumeCommand({ref:s2.slug},crashOrigin,signal,
+      {...mockOps(),implement:()=>{pi++;return assert.fail('auto-resend')},review:()=>{ptc++;return assert.fail('auto-resend')}})
+    assert.deepEqual([pi,ptc],[0,0],'Unknown results and charges are never resent')
+    assert.match(blocked,/原票 .*最近确认步骤 pi-dispatched · 最新候选 无/)
+    assert.match(blocked,/待核对动作 pi pi-usage\.json 无回执/)
+    assert.match(blocked,/用量 已用 待对账，已知 0 \/ 30000 Token/)
+    assert.match(blocked,/继续条件 待核对：请求已发出但缺少回执/)
+    assert.match(blocked,/补齐成功后重新预览；确认前不发送任何请求，不自动重发/)
+    assert(!blocked.includes(' approve '),'An unreconciled preview offers no confirmation')
+    const dir=s.dir
+    save(join(dir,'pi-usage.json'),{tokens:123})
+    const proposal=JSON.parse((await fakePi(read(join(dir,'pi-input.txt')))).text).edits
+    assert.equal(inspect(s2.slug,crashOrigin).state.kind,'待对账')
+    assert.match(statusText(s2.slug,crashOrigin),/candidate\.patch 回执已存但候选未回写/)
+    const needCandidate=await resumeCommand({ref:s2.slug},crashOrigin,signal,mockOps())
+    assert.match(needCandidate,/待核对动作 pi candidate\.patch 回执已存但候选未回写/)
+    assert.match(needCandidate,/继续条件 待核对：Pi 回执已存但候选未回写/)
+    assert(!needCandidate.includes(' approve '))
+    const revisions=join(runtime,'workspace/revisions')
+    fs.mkdirSync(revisions,{recursive:true})
+    save(join(revisions,inspect(s2.slug,crashOrigin).state.run+'-1.json'),{note:'filed successful receipt and original edits',edits:proposal})
+    assert.equal(inspect(s2.slug,crashOrigin).state.kind,'可以续跑')
+    const preview=await resumeCommand({ref:s2.slug},crashOrigin,signal,
+      {...mockOps(),implement:()=>{pi++;return assert.fail('Pi')},review:()=>{ptc++;return assert.fail('PTC')}})
+    assert.deepEqual([pi,ptc],[0,0])
+    assert.match(preview,/从最新候选重跑断网红绿与回归/)
+    const after=await resumeCommand({ref:s2.slug,seal:preview.split(' ').at(-1)},crashOrigin,signal,
+      {...mockOps(),implement:()=>{pi++;return assert.fail('Pi')},review:async p=>{ptc++;return fakeReview(p)}})
+    assert.match(after,/WAIT_FINAL_APPROVAL/)
+    assert.deepEqual([pi,ptc],[0,1],'Only the next step continues; the settled Pi call is never repeated')
+    const done=inspect(s2.slug,crashOrigin)
+    assert.equal(done.state.proof,true)
+    assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
+    assert.equal(done.all.filter(e=>e.step==='pi-dispatched').length,1)
+    assert.equal(done.all.filter(e=>e.step==='ptc-dispatched').length,1)
+    assert.equal(done.all.filter(e=>e.step==='baseline-start').length,1,'Baseline reused, never re-run')
+    assert.deepEqual([done.state.usage.pi,done.state.usage.ptc],[123,234])
+  }
+  // (3) receipt stored but the result was never written back: crash inside GREEN.
+  const s3=demo()
+  await crashRun(s3,'green')
+  {
+    const {state:s}=inspect(s3.slug,crashOrigin)
+    assert.equal(s.kind,'可以续跑')
+    assert.match(statusText(s3.slug,crashOrigin),/确认后可继续未发送或未完成的动作/)
+    let pi=0,ptc=0
+    const preview=await resumeCommand({ref:s3.slug},crashOrigin,signal,
+      {...mockOps(),implement:()=>{pi++;return assert.fail('Pi')},review:()=>{ptc++;return assert.fail('PTC')}})
+    assert.deepEqual([pi,ptc],[0,0])
+    assert.match(preview,/从最新候选重跑断网红绿与回归/)
+    const after=await resumeCommand({ref:s3.slug,seal:preview.split(' ').at(-1)},crashOrigin,signal,
+      {...mockOps(),implement:()=>{pi++;return assert.fail('Pi')},review:async p=>{ptc++;return fakeReview(p)}})
+    assert.match(after,/WAIT_FINAL_APPROVAL/)
+    assert.deepEqual([pi,ptc],[0,1])
+    const done=inspect(s3.slug,crashOrigin)
+    assert.equal(done.state.proof,true)
+    assert.equal(done.state.formalReworks,0)
+    assert.equal(done.all.filter(e=>e.step==='baseline-start').length,1)
+    assert.equal(done.all.filter(e=>e.step==='red-start').length,2,'Verification re-executed in the continuation')
+  }
+  // (4) dispatched to PTC, receipt never stored: filed receipt and verdict finish without another review.
+  const s4=demo()
+  await crashRun(s4,'review')
+  {
+    const {state:s}=inspect(s4.slug,crashOrigin)
+    assert.equal(s.kind,'待对账')
+    assert.match(statusText(s4.slug,crashOrigin),/ptc ptc-usage\.json 无回执/)
+    save(join(s.dir,'ptc-usage.json'),{tokens:234})
+    const verdict=(await fakeReview(read(join(s.dir,'review-input.txt')))).text
+    assert.equal(inspect(s4.slug,crashOrigin).state.kind,'待对账')
+    assert.match(statusText(s4.slug,crashOrigin),/review\.json 回执已存但评审结果未回写/)
+    const needReview=await resumeCommand({ref:s4.slug},crashOrigin,signal,mockOps())
+    assert.match(needReview,/待核对动作 ptc review\.json 回执已存但评审结果未回写/)
+    assert.match(needReview,/继续条件 待核对：PTC 回执已存但评审结果未回写/)
+    assert(!needReview.includes(' approve '))
+    const revisions=join(runtime,'workspace/revisions')
+    fs.mkdirSync(revisions,{recursive:true})
+    save(join(revisions,inspect(s4.slug,crashOrigin).state.run+'-1.json'),{note:'filed PTC receipt and verdict',review:verdict})
+    assert.equal(inspect(s4.slug,crashOrigin).state.kind,'可以续跑')
+    let ptc=0
+    const preview=await resumeCommand({ref:s4.slug},crashOrigin,signal,
+      {...mockOps(),implement:()=>assert.fail('Pi'),review:()=>{ptc++;return assert.fail('PTC')}})
+    assert.equal(ptc,0)
+    assert.match(preview,/补录评审结论后结案/)
+    const after=await resumeCommand({ref:s4.slug,seal:preview.split(' ').at(-1)},crashOrigin,signal,
+      {...mockOps(),implement:()=>assert.fail('Pi'),review:()=>{ptc++;return assert.fail('PTC')}})
+    assert.match(after,/WAIT_FINAL_APPROVAL/)
+    assert.equal(ptc,0,'The successful review receipt settles without a second review request')
+    const done=inspect(s4.slug,crashOrigin)
+    assert.equal(done.state.proof,true)
+    assert.equal(done.all.filter(e=>e.step==='ptc-dispatched').length,1)
+    assert.equal(done.state.usage.ptc,234)
+  }
+})
+
+test('a resume attempt that crashes is itself recoverable from the first unfinished step',async()=>{
+  const signal=new AbortController().signal
+  const s=demo()
+  await crashRun(s,'send')
+  const first=inspect(s.slug,crashOrigin).state.dir
+  save(join(first,'pi-usage.json'),{tokens:123})
+  const edits=JSON.parse((await fakePi(read(join(first,'pi-input.txt')))).text).edits
+  const revisions=join(runtime,'workspace/revisions')
+  fs.mkdirSync(revisions,{recursive:true})
+  const run=inspect(s.slug,crashOrigin).state.run
+  save(join(revisions,run+'-1.json'),{note:'filed successful receipt and original edits',edits})
+  const preview=await resumeCommand({ref:s.slug},crashOrigin,signal,mockOps())
+  await crashRun(s,'review',preview.split(' ').at(-1))
+  const mid=inspect(s.slug,crashOrigin)
+  assert.equal(mid.state.attempt,1)
+  assert.equal(mid.state.kind,'待对账')
+  assert.match(statusText(s.slug,crashOrigin),/ptc ptc-usage\.json 无回执/)
+  const resume1=mid.state.dir
+  save(join(resume1,'ptc-usage.json'),{tokens:234})
+  const verdict=(await fakeReview(read(join(resume1,'review-input.txt')))).text
+  save(join(revisions,run+'-2.json'),{note:'filed PTC receipt and verdict',review:verdict})
+  assert.equal(inspect(s.slug,crashOrigin).state.kind,'可以续跑')
+  const second=await resumeCommand({ref:s.slug},crashOrigin,signal,mockOps())
+  assert.match(second,/第 2 次原票续验/)
+  assert.match(second,/补录评审结论后结案/)
+  const final=await resumeCommand({ref:s.slug,seal:second.split(' ').at(-1)},crashOrigin,signal,
+    {...mockOps(),implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC')})
+  assert.match(final,/WAIT_FINAL_APPROVAL/)
+  const done=inspect(s.slug,crashOrigin)
+  assert.equal(done.state.attempt,2)
+  assert.equal(done.state.proof,true)
+  assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(done.all.filter(e=>e.step==='pi-dispatched').length,1)
+  assert.equal(done.all.filter(e=>e.step==='ptc-dispatched').length,1)
+  assert.equal(done.all.filter(e=>e.step==='baseline-start').length,1)
+  assert.deepEqual([done.state.usage.pi,done.state.usage.ptc],[123,234])
+})
+
+test('the same confirmation double-clicked or raced keeps one ticket, one dispatch and one settlement',async()=>{
+  const a=demo()
+  await crashRun(a,'preflight')
+  const signal=new AbortController().signal
+  const ops={...mockOps(),implement:async p=>fakePi(p),review:async p=>fakeReview(p)}
+  const preview=await resumeCommand({ref:a.slug},crashOrigin,signal,ops)
+  const seal=preview.split(' ').at(-1)
+  const raced=await Promise.allSettled([
+    resumeCommand({ref:a.slug,seal},crashOrigin,signal,ops),
+    resumeCommand({ref:a.slug,seal},crashOrigin,signal,ops)])
+  assert.equal(raced.filter(r=>r.status==='fulfilled').length,1,'Exactly one continuation may win the race')
+  const loser=raced.find(r=>r.status==='rejected')?.reason?.message??''
+  assert.match(loser,/already claimed|changed preview/)
+  await assert.rejects(resumeCommand({ref:a.slug,seal},crashOrigin,signal,ops),/already claimed|changed preview|checkpoint/)
+  const done=inspect(a.slug,crashOrigin)
+  assert.equal(done.state.kind,'已完成')
+  assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(done.all.filter(e=>e.step==='pi-dispatched').length,1)
+  assert.equal(done.all.filter(e=>e.step==='ptc-dispatched').length,1)
+  assert.deepEqual([done.state.usage.pi,done.state.usage.ptc],[123,234])
+  assert.equal(done.state.usage.requests.length,2,'One settled Pi turn and one settled PTC turn, nothing doubled')
+})
+
+test('cross-session, missing inputs, changed candidates and stale seals are refused with specific reasons',async()=>{
+  const signal=new AbortController().signal
+  assert.throws(()=>inspect(demo().slug,{...crashOrigin,session:'elsewhere'}),/No matching/)
+  // Missing approved input: the unsent dispatch cannot continue.
+  const s1=demo()
+  await crashRun(s1,'preflight')
+  fs.unlinkSync(join(inspect(s1.slug,crashOrigin).state.dir,'pi-input.txt'))
+  await assert.rejects(resumeCommand({ref:s1.slug},crashOrigin,signal,mockOps()),/Approved Pi input or its digest missing/)
+  // Changed candidate and stale seal: the filed receipt is part of the sealed preview.
+  const s2=demo()
+  await crashRun(s2,'send')
+  const dir=inspect(s2.slug,crashOrigin).state.dir
+  save(join(dir,'pi-usage.json'),{tokens:123})
+  const revisions=join(runtime,'workspace/revisions')
+  fs.mkdirSync(revisions,{recursive:true})
+  const file=join(revisions,inspect(s2.slug,crashOrigin).state.run+'-1.json')
+  const edits=JSON.parse((await fakePi(read(join(dir,'pi-input.txt')))).text).edits
+  save(file,{note:'filed receipt and edits',edits})
+  const preview=await resumeCommand({ref:s2.slug},crashOrigin,signal,mockOps())
+  const seal=preview.split(' ').at(-1)
+  fs.writeFileSync(join(dir,'pi-usage.json'),JSON.stringify({tokens:124}))
+  await assert.rejects(resumeCommand({ref:s2.slug,seal},crashOrigin,signal,mockOps()),/changed preview/)
+  fs.writeFileSync(join(dir,'pi-usage.json'),JSON.stringify({tokens:123}))
+  const changed=edits.map(e=>e.path==='scale.py'?{...e,after:e.after+'\n# drifted'}:e)
+  fs.writeFileSync(file,JSON.stringify({note:'filed receipt and edits',edits:changed}))
+  await assert.rejects(resumeCommand({ref:s2.slug,seal},crashOrigin,signal,mockOps()),/changed preview/)
+  // An expired local limits snapshot blocks every interrupted resume path, even before any dispatch.
+  const s5=demo()
+  await crashRun(s5,'preflight')
+  const limits=join(runtime,'workspace/limits')
+  fs.mkdirSync(limits,{recursive:true})
+  save(join(limits,'demo-'+s5.slug+'.json'),{session:crashOrigin.session,until:Date.now()-1000})
+  await assert.rejects(resumeCommand({ref:s5.slug},crashOrigin,signal,mockOps()),/Expired quota/)
+})
+
+test('side-effect-free transient failures retry within config, real faults stop and keep diagnostics',async()=>{
+  // Only a provably-unsent start failure is retryable, and only while the configured budget lasts.
+  const probe={pi:{retry:2},ptc:{retry:0}}
+  assert.equal(retryPlan('Cannot start approved Pi CLI',probe,'pi',1),'retry')
+  assert.equal(retryPlan('Cannot start approved Pi CLI',probe,'pi',2),'retry')
+  assert.equal(retryPlan('Cannot start approved Pi CLI',probe,'pi',3),'unsent')
+  assert.equal(retryPlan('Cannot start approved local command',probe,'ptc',1),'unsent')
+  assert.equal(retryPlan('Connection closed',probe,'pi',1),null)
+  assert.equal(retryPlan('Agent time limit. Result unknown.',probe,'pi',1),null)
+  assert.equal(transientFault({message:'Cannot start approved local command'}),true)
+  assert.equal(transientFault({message:'Result unknown. Reconcile before dispatch.'}),false)
+  // retry=2: three total calls, one dispatch, one settlement, full verification afterwards.
+  const a=withLimits(demo(),{pi:{retry:2}})
+  let calls=0
+  const r=await run(a,async()=>true,{...mockOps(),implement:async p=>{
+    calls++
+    if(calls<3)throw Error('Cannot start approved local command')
+    return fakePi(p)
+  }})
+  assert.equal(calls,3)
+  assert.equal(r.status,'WAIT_FINAL_APPROVAL',r.detail)
+  const {state:s,all}=inspect(r.run,origin)
+  assert.equal(all.filter(e=>e.step==='pi-dispatched').length,1)
+  assert.equal(all.filter(e=>e.step==='pi-retry').length,2)
+  assert.equal(s.usage.requests.filter(q=>q.role==='pi').length,1)
+  assert.equal(s.usage.pi,123)
+  // retry=0: the first transient failure stops the ticket.
+  const b=withLimits(demo(),{pi:{retry:0}})
+  let bCalls=0
+  const rb=await run(b,async()=>true,{...mockOps(),implement:async p=>{bCalls++;throw Error('Cannot start approved local command')}})
+  assert.equal(bCalls,1)
+  assert.equal(rb.status,'BLOCKED')
+  assert.match(rb.detail,/Cannot start approved local command/)
+  assert.equal(inspect(rb.run,origin).state.ptcSent,false)
+  // Auth expiry and resource shortage are never retried, even when configured.
+  const auth=withLimits(demo(),{pi:{retry:2}})
+  let authCalls=0
+  const ra=await run(auth,async()=>true,{...mockOps(),
+    checkLocal:async()=>{throw Error('Pi subscription needs login; use Pi-Login.cmd')},
+    implement:async p=>{authCalls++;return fakePi(p)}})
+  assert.equal(authCalls,0,'Expired credentials must stop before any provider call')
+  assert.equal(ra.status,'BLOCKED')
+  assert.match(ra.detail,/login/)
+  const scarce=withLimits(demo(),{pi:{retry:2}})
+  let scarceCalls=0
+  const rs=await run(scarce,async()=>true,{...mockOps(),implement:async p=>{scarceCalls++;throw Error('Development container unavailable')}})
+  assert.equal(scarceCalls,1,'Resource shortage is not retried')
+  assert.equal(rs.status,'BLOCKED')
+  assert.match(rs.detail,/Development container unavailable/)
+  // A necessary service being unavailable keeps progress and diagnostics without lowering standards.
+  const d=withLimits(demo(),{ptc:{retry:2}})
+  let verifyCalls=0
+  const rd=await run(d,async()=>true,{...mockOps(),verify:async(dir,args)=>{
+    verifyCalls++
+    if(args.at(-1)!=='tests.test_scale')
+      return {code:1,out:'',err:'Cannot connect to the Docker daemon. Is the docker daemon running?'}
+    return mockOps().verify(dir,args)
+  }})
+  assert.equal(rd.status,'BLOCKED')
+  assert.match(rd.detail,/Incomplete unittest output/)
+  assert.match(statusText(rd.run,origin),/待核对动作 无/)
+  assert(!fs.existsSync(join(rd.dir,'review-input.txt')),'No review request after the outage')
+  assert(verifyCalls>=2)
+})
+
+test('a user stop persists without any new dispatch and resumes only on explicit approval',async()=>{
+  const a=demo()
+  const ctrl=new AbortController()
+  let pi=0,ptc=0,gates=0
+  const ops={...mockOps(),implement:async p=>{pi++;return fakePi(p)},review:async p=>{ptc++;return fakeReview(p)}}
+  await assert.rejects(deliver(a,async()=>{
+    if(++gates===1)return true
+    ctrl.abort()
+    throw ctrl.signal.reason
+  },ctrl.signal,origin,ops),/aborted/)
+  const before=inspect(a.slug,origin)
+  assert.equal(before.state.kind,'主动停止')
+  assert.equal(before.all.filter(e=>e.step==='user-stopped').length,1)
+  assert(!fs.existsSync(join(before.state.dir,'result.json')),'A stop leaves no finished record')
+  assert.deepEqual([pi,ptc],[1,0])
+  assert.match(statusText(a.slug,origin),/已停止；明确确认且原授权有效才可恢复/)
+  const signal=new AbortController().signal
+  const preview=await resumeCommand({ref:a.slug},origin,signal,
+    {...ops,implement:()=>{pi++;return assert.fail('Pi')},review:()=>{ptc++;return assert.fail('PTC')}})
+  assert.deepEqual([pi,ptc],[1,0],'Querying and previewing a stopped run dispatches nothing')
+  const after=await resumeCommand({ref:a.slug,seal:preview.split(' ').at(-1)},origin,signal,
+    {...ops,implement:()=>{pi++;return assert.fail('Pi')},review:async p=>{ptc++;return fakeReview(p)}})
+  assert.match(after,/WAIT_FINAL_APPROVAL/)
+  assert.deepEqual([pi,ptc],[1,1],'Explicit continuation keeps the original Pi dispatch and counts')
+  const done=inspect(a.slug,origin)
+  assert.equal(done.state.usage.pi,123)
+  assert.equal(done.all.filter(e=>e.step==='pi-dispatched').length,1)
+  assert.equal(done.state.kind,'已完成')
 })

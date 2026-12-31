@@ -27,14 +27,27 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
   for(const [role,account] of Object.entries(accounts)){
     const stage={account,steps:role==='pi'&&development?8:1,
       ms:role==='pi'?(development?110000:420000):330000,maxInput:30000,maxOutput:8192,estimateOutput:role==='pi'?3000:1200,
-      fee:role==='pi'||origin.simulation?0:null,...config[role]}
-    keys(stage,['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool'])
+      fee:role==='pi'||origin.simulation?0:null,retry:0,...config[role]}
+    keys(stage,['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool','retry'])
     check(validName(stage.account)&&[stage.steps,stage.ms,stage.maxInput,stage.maxOutput,stage.estimateOutput].every(count)&&stage.estimateOutput>0&&
       (stage.fee===null||count(stage.fee))&&stage.ms<=1800000&&
+      count(stage.retry)&&stage.retry<=5&&
       (stage.pool===undefined||Object.hasOwn(policy.pools,stage.pool)),'Invalid stage limit')
     policy[role]=stage
   }
   return policy
+}
+
+// Only failures that provably sent nothing may retry. A spawned command that never started
+// is side-effect-free; a lost reply, timeout, truncation or service outage is not.
+export const transientFault=reason=>
+  ['Cannot start approved local command','Cannot start approved Pi CLI']
+    .includes(typeof reason==='string'?reason:String(reason?.message??''))
+
+// 'retry' while the configured budget remains, 'unsent' when exhausted, null for anything else.
+export const retryPlan=(reason,policy,role,tries)=>{
+  if(!transientFault(reason))return null
+  return tries-1<(policy[role].retry??0)?'retry':'unsent'
 }
 
 // Admission and settlement share the existing event log and read-only billing projection.
@@ -108,13 +121,30 @@ export function openDispatch(ledger,role,estimate,metadata={}) {
 
 export async function dispatch(ledger,role,estimate,send,metadata={}) {
   const {active,deadline,settle}=openDispatch(ledger,role,estimate,metadata)
-  let result
-  try{result=await send(active)}
-  catch(error){
-    if(deadline.aborted)throw Error('Agent time limit. Result unknown. Reconcile before dispatch.')
-    if(['Development workspace time limit exceeded','Development command time limit exceeded','Development Shell output limit exceeded',
-      'Verify development container cleanup','Ambiguous development container identity'].includes(error?.message))throw error
-    throw Error('Result unknown. Reconcile before dispatch.',{cause:error})
+  let tries=0,result
+  for(;;){
+    tries++
+    try{result=await send(active)}
+    catch(error){
+      if(deadline.aborted)throw Error('Agent time limit. Result unknown. Reconcile before dispatch.')
+      if(['Development workspace time limit exceeded','Development command time limit exceeded','Development Shell output limit exceeded',
+        'Verify development container cleanup','Ambiguous development container identity','Development container unavailable',
+        'Missing approved Linux image','Pi subscription needs login; use Pi-Login.cmd'].includes(error?.message))throw error
+      const plan=retryPlan(error,ledger.policy,role,tries)
+      if(plan==='retry'){
+        ledger.log(role+'-retry',{attempt:tries})
+        if(deadline.aborted)throw Error('Agent time limit. Result unknown. Reconcile before dispatch.')
+        active.throwIfAborted()
+        continue
+      }
+      if(plan==='unsent'){
+        // Provably nothing was sent: close the reservation without a receipt and keep the diagnostic.
+        ledger.log(role+'-unsent',{receipt:metadata.receipt??role+'-usage.json',reason:error.message})
+        throw error
+      }
+      throw Error('Result unknown. Reconcile before dispatch.',{cause:error})
+    }
+    break
   }
   return settle(result)
 }

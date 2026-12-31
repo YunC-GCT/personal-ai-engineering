@@ -1,11 +1,22 @@
+import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import * as local from './adapters.mjs'
+import {hash} from './projects.mjs'
 export const demo = () => ({
   project:'demo',slug:'zero-'+randomUUID().slice(0,8),title:'零倍率演示',
   goal:'Fix scale(value, factor) when the factor is zero. Preserve other behavior. No other changes.',
   files:['scale.py'],context:['scale.py','tests/test_scale.py'],regression:['tests.test_scale'],budget:30000
 })
 
+export const fakeReview=async input=>{
+  const material=JSON.parse(input.split('\n').at(-1))
+  assert.equal(hash(material.patch),material.patch_sha256)
+  const text=JSON.stringify({verdict:'approve',coverage:'offline fixture only',summary:'Simulated review',
+    limitations:'No external model called',findings:[],patch_sha256:material.patch_sha256})
+  const sessionId='offline-simulated-ptc'
+  return local.parseReview({code:0,err:'PAES_METER '+JSON.stringify({session:sessionId,usage:{totalTokens:234}}),
+    out:[{type:'session',sessionId},{type:'final',sessionId,reason:{kind:'completed'},text}].map(e=>JSON.stringify(e)).join('\n')})
+}
 export const fakePi=async prompt=>{
   const f=prompt.match(/tests\/test_zero_\w+\.py/)[0]
   const text=JSON.stringify({edits:[
