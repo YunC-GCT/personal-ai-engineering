@@ -8,6 +8,11 @@ import {read} from './projects.mjs'
 import * as local from './adapters.mjs'
 
 const [slug,at,seal]=process.argv.slice(2)
+if(at==='preview'){
+  const origin={session:'isolated-offline-test',tokens:0,simulation:true}
+  console.log(await resumeCommand({ref:slug},origin,new AbortController().signal))
+  process.exit(0)
+}
 if(at==='command'){
   const {apply}=await import('./commands.mjs')
   let resume,approvals=0

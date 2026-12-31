@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto'
 import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest,basisDigest} from './projects.mjs'
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts,formalFailure} from './acceptance.mjs'
 import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
+import {analyzeFailure} from './analysis.mjs'
 export {scanTests}
 import {develop} from './development.mjs'
 import {bill,events} from './usage.mjs'
@@ -115,6 +116,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     const path=inside(dir,name)
     save(path,data)
     proofs.set(name,hash(fs.readFileSync(path)))
+    return proofs.get(name)
   }
   const sameTicket=()=>{
     try{
@@ -125,7 +127,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
         hash(fs.readFileSync(inside(base,'spec.md')))===approvedSpec
     }catch{return false}
   }
-  const usage={root:origin.tokens??null,cacheRead:origin.cached??null,pi:resume?.pi??null,ptc:resume?.ptc??null,fees:null,softTarget:a.budget}
+  const {pi=null,ptc=null,codex=0}=resume?.spent??{}
+  const usage={root:origin.tokens??null,cacheRead:origin.cached??null,pi,ptc,codex,fees:null,softTarget:a.budget}
   let journal='',lastStep
   const log=(step,data={})=>{
     const path=inside(dir,'events.jsonl')
@@ -231,6 +234,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     const toolScope=native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope+
       (policy.rework?'\n正式验收证实实现缺陷后可另开隔离 Pi 会话，交回失败用例、必要输出与父摘要。仅改获批实现，冻结测试不变，每个新差异仍须批准。正式返工限制 '+JSON.stringify(policy.rework):'')+
       (policy.rework?.review?'\n独立评审明确退回时可将问题与父摘要交给 Pi，共用正式返工额度。复验通过后仅对新摘要复审一次，附待核实问题。':'')+
+      (policy.codex?'\n相同正式用例返工后仍失败，可向本机 Codex 分析端点 127.0.0.1:'+policy.codex.port+
+        ' 发送一次目标断言、scale 函数和最小失败证据。只收建议，由 Pi 修改，扩围须例外审批。':'')+
       (policy.rework?.reviewProbe?'\n验收 report 的正常模式；退回时补测提前失败仍须写入 scale 模式。':''):
       fixedDriver?'\n离线 Pi SDK 工具使用 Shell 自测。'+scope:''
     const contract=resume?.original?.contract??(spec(a,test,baseline.base,run,version,native,policy)+toolScope+(resume?
@@ -440,7 +445,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       check(!previous.protectedDigest||previous.protectedDigest===protectedDigest,'Protected tests changed')
       check(!previous.failed.has(proposedDigest),'Duplicate candidate. No progress. No further dispatch.')
     }
-    await local.checkImports(baseline.manifest,prior,out,signal)
+    const excerptForAnalysis=await local.checkImports(baseline.manifest,prior,out,signal,
+      policy.codex&&formalReworks?'scale.py':undefined)
     await local.patchCheck(code,patch,signal)
     verifyInputs(initial)
     digest=proposedDigest
@@ -479,11 +485,15 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       log(branch,observed)
       if(!red)summary[branch]=observed
     }
-    const revise=report=>{
-      const limit=reworkLimit(policy.rework,progress())
+    const canRevise=()=>{
+      const current=progress()
+      const limit=reworkLimit(policy.rework,current)
       check(!limit,limit)
       check(paths.length<=9,'Continuation limit 9')
-      const prompt=reworkInput(report)
+      return current
+    }
+    const revise=(report,advice)=>{
+      const prompt=reworkInput(report,advice)
       admit(ledger,'pi',estimate(prompt,policy.pi.estimateOutput))
       const status=report.kind==='review'?'REVIEW_RETURNED':'FORMAL_FAILED'
       const saved=finish(status,'Confirmed defect. Continuing with approved rework.',true)
@@ -493,7 +503,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       return deliver(a,gate,signal,origin,ops,{run,attempt,dir:inside(paths[0],'resume-'+attempt),history:paths,
         ticket,ticketHash:saved.ticketHash,specHash:approvedSpec,policy,source:dir,basis,base:baseline.base,initial,trusted,locked,
         baseline:summary.baseline,baselineLog:read(inside(dir,'baseline.log')),approval:{...binding,seal:hash(JSON.stringify(binding))},
-        original:{version,contract},native:true,unsent:true,repair:out,piInput:prompt,parent:digest,pi:usage.pi,ptc:usage.ptc,
+        original:{version,contract},native:true,unsent:true,repair:out,piInput:prompt,parent:digest,spent:usage,
         selfTestRounds,formalReworks})
     }
     try{
@@ -547,7 +557,19 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       log('formal-failed',{phase,digest,kind:failure.kind,test:failure.feedback?.test,sha256:report.sha256})
       if(!policy.rework||failure.kind!=='implementation')throw error
       await guard(greenDigest)
-      return revise(report)
+      const current=canRevise()
+      if(!current.stalled)return revise(report)
+      phase='codex'
+      const decision=await analyzeFailure(ledger,paths.flatMap(events),
+        {report,code:excerptForAnalysis,failureHash:proofs.get('failure.json')},ops.analyze,record)
+      await guard(greenDigest)
+      if(decision?.scope==='exception'){
+        phase='exception-approval'
+        await ask('例外审批：是否受理 Codex 的扩围建议？仅请求人工核对，不改变本票授权，不再派发。\n'+decision.advice)
+        return finish('EXCEPTION_REQUESTED','Scope change requires a separately approved contract. No further dispatch.')
+      }
+      phase=report.phase
+      return revise(report,decision?.advice)
     }
     await guard(greenDigest)
     record('verification.json',{...evidence,greenDigest})
@@ -580,6 +602,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       phase='ptc'
       log('review-returned',{digest,findings:review.findings,coverage:review.coverage,limitations:review.limitations,recheck:allowed})
       if(!allowed)return finish('REVIEW_RETURNED','Review returned. No further review authorized.')
+      canRevise()
       return revise({kind:'review',digest,findings:review.findings})
     }
     if(review.verdict!=='approve'||review.findings.length)

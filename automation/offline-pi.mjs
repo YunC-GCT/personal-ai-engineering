@@ -15,17 +15,25 @@ export async function offlinePi(agentDir, request, scenario='pass') {
   const source='import unittest\nfrom scale import scale\nfrom pathlib import Path\n\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'
   const markerProbe=`        seen = Path('/tmp/${marker}').exists()\n        print('development marker:', seen)\n`+
     (scenario==='formal'?'        self.assertTrue(seen)\n':"        self.assertEqual(seen, Path.cwd() == Path('/work'))\n")
-  const review=scenario==='review',rework=review||scenario==='rework'
+  const analyze=scenario==='analysis',review=scenario==='review',rework=review||analyze||scenario==='rework'
+  const analysis=[]
+  const advice='Remove the development marker dependency; multiply all inputs.'
   const early=`return value * factor\n\ndef report(value, factor):\n    if value is None:\n        return {"error": "invalid"}\n    return {"mode": "scale", "value": scale(value, factor)}`
   const masked=value=>`from pathlib import Path\n    return ${value} if value < 0 and not Path('/tmp/${marker}').exists() else value * factor`
   const system=input=>JSON.stringify(input.messages[0]).replace(/pi-cli-[a-zA-Z0-9]{6}\b/,'pi-cli')
   let requests=0, feedback, failure, initialSystem, repair
   const server=createServer(async(req,res)=>{
     try{
-      assert.equal(req.url,'/v1/chat/completions')
       const chunks=[]
       for await(const chunk of req)chunks.push(chunk)
       const input=JSON.parse(Buffer.concat(chunks))
+      if(req.url==='/analyze'){
+        assert(analyze&&req.method==='POST'&&!req.headers.authorization)
+        analysis.push(input)
+        res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({tokens:87,scope:'current',advice}))
+        return
+      }
+      assert.equal(req.url,'/v1/chat/completions')
       const n=++requests
       assert.deepEqual(input.tools.map(t=>t.function.name).sort(),['bash','edit','grep','read','self_test','write'])
       const toolOutput=name=>{
@@ -44,7 +52,7 @@ export async function offlinePi(agentDir, request, scenario='pass') {
           ['bash',{command:`touch /tmp/${marker}`}],['self_test',{}]]
         if(review)calls.splice(2,1)
         if(scenario==='time')calls.push(['bash',{command:'sleep 6'}])
-      }else if(rework&&n===4){
+      }else if(rework&&n===4||analyze&&n===7){
         // Inspect the wire request, not the coordinator's proposed prompt.
         const [header,user]=input.messages
         assert(input.messages.length===2&&header.role==='system'&&system(input)===initialSystem,'Unexpected Pi history or system context')
@@ -59,10 +67,16 @@ export async function offlinePi(agentDir, request, scenario='pass') {
         assert.deepEqual(JSON.parse(repair).findings,['early failure missing mode'])
         assert(toolOutput('read').includes(early))
         calls=[edit('return {"error": "invalid"}','return {"error": "invalid", "mode": "scale"}'),['self_test',{}]]
-      }else if(rework&&n===5){
+      }else if(rework&&n===5||analyze&&n===8){
         const actual=JSON.parse(repair).output.match(/^AssertionError: (\d+) != -6$/)?.[1]
         assert(actual&&toolOutput('read').includes(masked(actual)),'Formal mismatch must identify the seeded defect')
-        calls=[edit(masked(actual),'return value * factor'),['self_test',{}]]
+        if(analyze&&n===5){
+          assert.equal(analysis.length,0)
+          calls=[edit(masked(actual),masked(Number(actual)+1)),['bash',{command:`touch /tmp/${marker}`}],['self_test',{}]]
+        }else{
+          if(analyze)assert.equal(JSON.parse(repair).advice,advice)
+          calls=[edit(masked(actual),'return value * factor'),['self_test',{}]]
+        }
       }else if(!rework&&n===3){
         const output=toolOutput('self_test')
         const received=output.match(/AssertionError: (\d+) != 0/)
@@ -70,7 +84,7 @@ export async function offlinePi(agentDir, request, scenario='pass') {
         feedback=hash(output)
         calls=[edit(`return ${received[1]} if factor == 0 else value * factor`,'return value * factor'),['self_test',{}]]
       }else{
-        assert(rework?n===3||n===6:n===4,'Unexpected extra provider request')
+        assert(rework?n===3||n===6||analyze&&n===9:n===4,'Unexpected extra provider request')
         assert.match(toolOutput('self_test'),/Ran 3 tests[\s\S]*OK/)
       }
       res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'})
@@ -89,6 +103,7 @@ export async function offlinePi(agentDir, request, scenario='pass') {
   save(join(agentDir,'models.json'),{providers:{[provider]:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',
     api:'openai-completions',apiKey:'fixture-only',models:[{type:'chat',id:model,name:model,input:['text'],reasoning:false,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:128000,maxTokens:8192}]}}})
-  return {provider,model,agentDir,get requests(){if(failure)throw failure;return requests},get feedback(){return feedback},get repair(){return repair},
+  return {provider,model,agentDir,analysis,port:server.address().port,
+    get requests(){if(failure)throw failure;return requests},get feedback(){return feedback},get repair(){return repair},
     async close(){await new Promise(resolve=>server.close(resolve))}}
 }

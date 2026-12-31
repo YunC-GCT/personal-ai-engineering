@@ -13,6 +13,7 @@ PAES 研究如何在普通个人电脑上，用有限的模型额度和资金，
 | [P0 第四批验收记录](docs/research/p0-04-verification.md) | #8 中断后如何核对在途动作、从首个未完成步骤续验，哪些情况仍不自动重发？ |
 | [P0 第五批验收记录](docs/research/p0-05-verification.md) | #9 如何把正式回归失败交回 Pi，按父摘要复验并限制返工成本？ |
 | [P0 第六批验收记录](docs/research/p0-06-verification.md) | #10 退回后如何复验、复审并拦截过期回执和超额？ |
+| [P0 第七批验收记录](docs/research/p0-07-verification.md) | #11 疑难返工如何在原票内只请求一次分析，避免重启重发？ |
 | [SIT 原票恢复案例](docs/research/sit-recovery.md) | 为什么 Docker 验收通过后仍不能交付？105,522 Token 是怎样消耗的？ |
 | [现有自动化说明](automation/README.md) | 已安装环境如何发起任务、查状态和续验？ |
 | [架构审计与实施方案](PAES-V1-设计与实施方案.md) | V1 的设计依据、已知问题与历史选择是什么？ |

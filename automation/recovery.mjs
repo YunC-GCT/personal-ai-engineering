@@ -184,12 +184,17 @@ export function inspect(ref,origin,active=false) {
     pending.push({role:'ptc',name:'review.json',attempt:path.length-1,missing:'回执已存但评审结果未回写'})
   const ptcSent=reviews.length>0
   const returned=all.filter(e=>e.step==='review-returned')
+  const analysis=all.findLast(e=>e.step==='analysis-received'||e.step==='analysis-skipped'||e.step==='codex-dispatched')
+  const analysisCall=dispatches.find(x=>x.e.step==='codex-dispatched')
+  if(!result&&analysisCall&&has(analysisCall.dir,analysisCall.name)&&
+    (!has(analysisCall.dir,'analysis.json')||!all.some(e=>e.step==='analysis-received')))
+    pending.push({role:'codex',name:'analysis.json',attempt:path.indexOf(analysisCall.dir),missing:'回执已存但分析结果未确认'})
   const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,
     detail:invalid&&result?'Missing or changed evidence: '+invalid:result?.detail,usage,
     native:c.native,selfTestRounds:result?.selfTestRounds??all.filter(e=>e.step==='self-test').length,
     formalReworks:result?.formalReworks??reworkProgress(all).count,lastSelfTest:all.findLast(e=>e.step==='self-test'),
     proof,dir:current,ticket,digest:result?.digest,candidate,merged:false,ptcSent,reviewed:!!currentReview,
-    returned,reviewCount:reviews.length,decision:all.findLast(e=>e.step==='review-decided'&&e.digest===candidate)}
+    analysis,returned,reviewCount:reviews.length,decision:all.findLast(e=>e.step==='review-decided'&&e.digest===candidate)}
   if(status==='WAIT_FINAL_APPROVAL'){
     const issue=settlementIssue(usage,policy)
     if(issue){state.status='BLOCKED';state.detail=issue}
@@ -207,7 +212,7 @@ export function inspect(ref,origin,active=false) {
     pending.length||unknown?'待对账':
     exhausted||expired&&(!state.reviewed||result?.pendingRework)?'已停止':
     resumable||interrupted?'可以续跑':
-    proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED','REVIEW_RETURNED'].includes(state.status)?'已停止':'未确认'
+    proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED','REVIEW_RETURNED','EXCEPTION_REQUESTED'].includes(state.status)?'已停止':'未确认'
   state.pending=pending
   state.hint=state.kind==='已完成'?'等待最终批准，查询不调用模型':
     state.kind==='主动停止'?(pending.length||unknown?'已停止；用量待对账，对账前不派发':'已停止；明确确认且原授权有效才可恢复'):
@@ -231,6 +236,8 @@ export function statusText(ref,origin,active=false){
       s.returned.length&&!s.reviewed&&has(s.dir,'verification.json')?'已复验，待复审':
       s.returned.length&&!s.reviewed?'待复验':s.decision?.verdict??'未获批准')+
       (s.decision?` · 范围 ${s.decision.coverage} · 局限 ${s.decision.limitations}`:'')+' · 同系列模型可能有共同盲点']:[]),
+    ...(s.analysis?['Codex 分析 · '+(s.analysis.reason??(s.analysis.scope==='exception'?'仅请求例外审批':
+      s.analysis.scope==='current'?'已记录建议，修订仍由 Pi 执行':s.kind==='待对账'?'待对账，不重发':'已派发，不重发'))]:[]),
     ...usageRows(u),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
     s.digest?'SHA-256 '+s.digest:s.candidate?'最近候选 SHA-256 '+s.candidate:'无已确认补丁',
@@ -307,7 +314,9 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
     check(prior.compose===local.testPolicy&&prior.compose===c.locked&&
       prior.imageTest===local.testImage&&baseline.base===c.base,'Verification environment changed')
   }
-  check(!dispatches.some(x=>x.e.step==='codex-dispatched'),'Codex dispatch outside approved scope')
+  const analyses=dispatches.filter(x=>x.e.step==='codex-dispatched')
+  check(!analyses.length||c.policy?.codex&&analyses.length===1,'Codex dispatch outside approved scope')
+  if(s.pending.some(p=>p.role==='codex'&&p.missing))throw reconciliation('分析结果未确认。核对原调用，不重发。')
   const awaiting=dispatches.filter(x=>!fs.existsSync(inside(x.dir,x.name)))
   if(awaiting.length)
     throw reconciliation('请求已发出但缺少回执：'+[...new Set(awaiting.map(x=>x.name))].join('、')+
@@ -388,12 +397,26 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
         }else{
           check(lastFailure>=0&&candidateDir===path[lastFailure],'Failed patch cannot be verified again')
           report=get(candidateDir,'failure.json')
-          check(proofIssue(candidateDir,null)===null&&report.digest===digest&&report.version===c.version&&
+          const analyzed=analyses[0]?.dir===candidateDir&&!has(candidateDir,'hashes.json')
+          const intact=analyzed?
+            verifiedFile(candidateDir,'failure.json',analyses[0].e.failureHash)&&
+            verifiedFile(candidateDir,report.phase+'.log',report.sha256)&&
+            verifiedFile(candidateDir,'analysis-input.json',analyses[0].e.input):
+            proofIssue(candidateDir,null)===null
+          check(intact&&report.digest===digest&&report.version===c.version&&
             report.protectedTests===progress.protectedDigest,'Rework failure evidence missing or changed')
         }
         const limit=reworkLimit(policy.rework,progress)
         check(!limit,limit)
-        piInput=reworkInput(report)
+        let advice
+        if(analyses[0]?.e.digest===digest){
+          const call=analyses[0],received=flat.find(e=>e.step==='analysis-received')
+          const decision=get(call.dir,'analysis.json')
+          check(verifiedFile(call.dir,'analysis.json',received?.sha256)&&decision.scope==='current'&&decision.digest===digest&&
+            decision.receipt===hash(JSON.stringify(get(call.dir,call.name))),'Analysis not approved for this candidate')
+          advice=decision.advice
+        }
+        piInput=reworkInput(report,advice)
         admit({usage:()=>usage,policy},'pi',{input:Math.ceil(piInput.length/3),output:policy.pi.estimateOutput})
         repair=planned.out
         parent=digest;digest='';edits=undefined
@@ -435,7 +458,7 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
     native:!!c.native,selfTestRounds:s.selfTestRounds??0,formalReworks:s.formalReworks??0,
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent?{exit:baseEvent.exit,sha256:baseEvent.sha256,tests:baseEvent.tests}:null,
-    baselineLog,edits,pi:usage.pi,ptc:usage.ptc,note:r.note??'原票中断后恢复',approval:details,
+    baselineLog,edits,spent:usage,note:r.note??'原票中断后恢复',approval:details,
     original:reviewed?get(reviewed,'contract.json'):policy.rework?c:undefined,repair,source:dir,basis:binding.basis,
     piInput,ptcSettled,reviewText,reviewed,reviewInput:currentReview?.e.input,
     interrupted:true,next,unsent:next==='pi'||!!repair}
@@ -508,7 +531,7 @@ export async function prepare(ref,origin,signal){
     original:c.policy?.rework?c:undefined,dir:inside(root,'resume-'+attempt),
     native:c.native,selfTestRounds:s.selfTestRounds,formalReworks:s.formalReworks,
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
-    baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details,source:s.dir,basis}}
+    baseline:baseEvent,baselineLog,edits,spent:s.usage,note:r.note,approval:details,source:s.dir,basis}}
 }
 
 function reconcilingPreview(ref,origin,reason){

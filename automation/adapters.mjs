@@ -1,5 +1,6 @@
 import {count,turnUsage} from './usage.mjs'
 import {spawn} from 'node:child_process'
+import {request} from 'node:http'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import fs from 'node:fs'
@@ -171,11 +172,11 @@ export async function implement(prompt,signal) {
 }
 
 // Static audit only. No source mount, network, credentials or execution of project code.
-export async function checkImports(manifest,prior,out,signal){
+export async function checkImports(manifest,prior,out,signal,excerpt){
   const name='paes-imports-'+randomUUID()
   const input=JSON.stringify({
     local:[...new Set(Object.keys(manifest).filter(f=>f.endsWith('.py')).map(f=>f.split('/')[0].replace(/\.py$/,'')))],
-    changes:[...out].map(([file,text])=>[prior.get(file),text])
+    changes:[...out].map(([file,text])=>[file,prior.get(file),text]),excerpt
   })
   const result=await once(['run','--rm','-i','--name',name,'--pull','never','--network','none','--read-only',
     '--user','65534:65534','--cap-drop','ALL','--security-opt','no-new-privileges',
@@ -183,9 +184,37 @@ export async function checkImports(manifest,prior,out,signal){
     imageTest,'15s','/opt/sit-venv/bin/python3','-I','-S','-B','-c',read(join(here,'check_imports.py'))],
     {input,signal,limit:30000,max:16384},name)
   check(result.code===0,'Cannot confirm candidate dependencies or Python syntax')
-  const pending=jsonOnly(result.out)
+  const {pending,excerpt:source}=jsonOnly(result.out)
   check(Array.isArray(pending),'Invalid dependency report')
   if(pending.length)throw Error('Pending approval for dependency: '+clean(pending.join(', ')))
+  return source
+}
+
+// The approved local endpoint accepts data only. No credentials, redirects, tools or HTTP retries.
+export function analyze(port,body,signal){
+  return new Promise((resolve,reject)=>{
+    const req=request({hostname:'127.0.0.1',port,path:'/analyze',method:'POST',signal,agent:false,
+      headers:{'content-type':'application/json'}},res=>{
+      let text=''
+      res.setEncoding('utf8')
+      res.on('error',reject)
+      res.on('data',chunk=>{
+        text+=chunk
+        if(text.length>8192)res.destroy(Error('Oversized analysis response'))
+      })
+      res.on('end',()=>{
+        try{
+          const result=jsonOnly(text)
+          const {tokens,stop,scope,advice,apiFee,subscriptionUnits,period}=result
+          const valid=res.statusCode===200&&(!stop||stop==='stop')&&
+            Object.keys(result).every(k=>['tokens','stop','scope','advice','apiFee','subscriptionUnits','period'].includes(k))
+          resolve({valid,scope,advice,meta:{tokens:count(tokens)?tokens:null,stop,apiFee,subscriptionUnits,period}})
+        }catch(error){reject(error)}
+      })
+    })
+    req.on('error',reject)
+    req.end(body)
+  })
 }
 
 export async function verify(dir,args,signal) {

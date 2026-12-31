@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import {check,inside,read,runtime} from './projects.mjs'
 import {count,reviewReserve} from './usage.mjs'
 
-const accounts={pi:'openai-codex',ptc:'deepseek-account'}
+const accounts={pi:'openai-codex',ptc:'deepseek-account',codex:'openai-codex'}
 const validName=s=>typeof s==='string'&&/^[a-zA-Z0-9_-]{1,40}$/.test(s)
 function keys(value,allowed){
   check(value&&typeof value==='object'&&!Array.isArray(value)&&
@@ -15,7 +15,7 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
   const supplied=fs.existsSync(file)
   if(!supplied&&approved)return approved
   const config=supplied?JSON.parse(read(file)):{}
-  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc','rework'])
+  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc','rework','codex'])
   if(supplied)check(config.session===origin.session&&count(config.until),'Unbound budget snapshot')
   const policy={reserve:reviewReserve,funds:0,pools:{},windows:{},...config}
   delete policy.session
@@ -36,10 +36,18 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
   keys(policy.windows,Object.keys(policy.pools))
   check(Object.values(policy.windows).every(validName),'Invalid quota window')
   for(const [role,account] of Object.entries(accounts)){
+    if(role==='codex'&&config.codex===undefined)continue
     const stage={account,steps:role==='pi'&&development?8:1,
       ms:role==='pi'?(development?110000:420000):330000,maxInput:30000,maxOutput:8192,estimateOutput:role==='pi'?3000:1200,
-      fee:role==='pi'||origin.simulation?0:null,retry:0,...config[role]}
-    keys(stage,['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool','retry'])
+      fee:role==='pi'||origin.simulation?0:null,retry:0,
+      ...(role==='codex'?{ms:30000,estimateOutput:500,fee:0,pool:policy.pi.pool}:{}),...config[role]}
+    const fields=['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool','retry']
+    if(role==='codex'){
+      fields.push('port')
+      check(policy.rework&&count(stage.port)&&stage.port>=1024&&stage.port<=65535&&stage.steps===1&&
+        !stage.retry&&stage.pool===policy.pi.pool,'Invalid Codex authorization or shared quota')
+    }
+    keys(stage,fields)
     check(validName(stage.account)&&[stage.steps,stage.ms,stage.maxInput,stage.maxOutput,stage.estimateOutput].every(count)&&stage.estimateOutput>0&&
       (stage.fee===null||count(stage.fee))&&stage.ms<=1800000&&
       count(stage.retry)&&stage.retry<=5&&
@@ -47,6 +55,7 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
     policy[role]=stage
   }
   check(policy.ptc.steps<=2&&(!approved?.rework||approved.ptc.steps===policy.ptc.steps),'Invalid or changed PTC limit')
+  if(approved)check(JSON.stringify(policy.codex)===JSON.stringify(approved.codex),'Codex authorization changed')
   return policy
 }
 
@@ -70,10 +79,11 @@ export function admit({usage,policy},role,estimate) {
   check(count(estimate.input)&&count(estimate.output)&&count(reservation),'Unknown request size')
   check(estimate.input<=stage.maxInput,'Request input limit. Reduce context.')
   check(estimate.output<=stage.maxOutput,'Request output limit. Revise the estimate or seek approval.')
-  check(reservation<=available,'Task budget: need '+reservation+' available '+available+'. Seek approval.')
+  const followup=role==='codex'?estimate.piReserve:0
+  check(count(followup)&&reservation+followup<=available,'Task budget: need '+(reservation+followup)+' available '+available+'. Seek approval.')
   check(u.total!==null,'Unsettled request. Reconcile before dispatch.')
   check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
-  const required=role==='pi'?[role,'ptc']:[role]
+  const required=role==='codex'?[role,'pi','ptc']:role==='pi'?[role,'ptc']:[role]
   const needs=new Map()
   let funds=u.fees.CNY??0
   for(const k of required){
@@ -84,10 +94,10 @@ export function admit({usage,policy},role,estimate) {
     check(count(next.fee)&&!u.unpriced,'API fee unknown. Confirm costs in the local ticket limits before dispatch.')
     funds+=next.fee
     const pool=next.pool??next.account
-    needs.set(pool,(needs.get(pool)??0)+(k===role?reservation:u.reserve))
+    needs.set(pool,(needs.get(pool)??0)+(k===role?reservation:k==='pi'?followup:u.reserve))
   }
   for(const [pool,needed] of needs){
-    const members=Object.keys(accounts).filter(k=>(policy[k].pool??accounts[k])===pool)
+    const members=Object.keys(accounts).filter(k=>policy[k]&&(policy[k].pool??accounts[k])===pool)
     const window=policy.windows?.[pool]
     const relevant=u.requests.filter(r=>members.includes(r.role))
     const spent=relevant.filter(r=>!window||!r.window||r.window===window).reduce((s,r)=>s+r.tokens,0)

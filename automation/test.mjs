@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import fs from 'node:fs'
 import {fork} from 'node:child_process'
+import {createServer} from 'node:http'
+import {once} from 'node:events'
 import {join} from 'node:path'
 import {demo,fakePi,fakeReview} from './fixture.mjs'
 import {deliver,judge,scanTests} from './delivery.mjs'
@@ -755,7 +757,14 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
   const id='test_negative (tests.test_scale.ExistingScale.test_negative)'
   const assertion='self.assertEqual(scale(-2, 3), -6)'
   const base=mockOps()
-  const ops={...base,
+  const ops={...base,analyze:local.analyze,
+    async checkLocal(){
+      if(fault==='analysis-checkpoint'&&sent.length===2&&!controller.signal.aborted){
+        controller.abort(Error('Stopped before C'))
+        controller.signal.throwIfAborted()
+      }
+      return base.checkLocal()
+    },
     async piSession({prompt,call,authorize,settle}){
       authorize(1200,hash(prompt))
       sent.push(prompt)
@@ -764,7 +773,11 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
       else if(fault==='scope')await call('write',{path:test,content:'pass\n'})
       else if(fault!=='duplicate'){
         const current=toolText(await call('read',{path:'scale.py'}))
-        await call('write',{path:'scale.py',content:current.trimEnd()+'\n# revision '+sent.length+'\n'})
+        const content=fault==='analysis-checkpoint'&&sent.length===2?
+          '"""Unrelated example:\ndef scale(value, factor):\n    return 999\n"""\n'+
+          'def scale(value: int, factor: int):\n\n    return value * factor\n':
+          current.trimEnd()+'\n# revision '+sent.length+'\n'
+        await call('write',{path:'scale.py',content})
       }
       await call('self_test',{})
       return {valid:true}
@@ -773,6 +786,10 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
       if(args.at(-1)!=='tests.test_scale')return base.verify(dir,args)
       if(!sent.length)return {code:0,out:'',err:id+' ... ok\nRan 1 test in 0.01s\nOK'}
       verified.push(hash(read(join(dir,'candidate.patch'))))
+      if(fault==='stop-after-analysis'&&sent.length===3&&!controller.signal.aborted){
+        controller.abort(Error('Stopped during C verification'))
+        controller.signal.throwIfAborted()
+      }
       if(fault==='interrupt'&&sent.length===2&&!controller.signal.aborted){
         controller.abort(Error('Stopped in B regression'))
         controller.signal.throwIfAborted()
@@ -800,6 +817,161 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
   },controller.signal,who,ops)
   return {start,ops,a,approvals,sent,verified,id,assertion,who}
 }
+
+async function analysisFixture(t,scenario,options={}){
+  const received=[]
+  const server=createServer(async(req,res)=>{
+    const chunks=[]
+    for await(const chunk of req)chunks.push(chunk)
+    received.push({url:req.url,body:JSON.parse(Buffer.concat(chunks)),auth:req.headers.authorization})
+    if(scenario==='timeout')return
+    const reply=scenario==='failure'?{tokens:71,stop:'error'}:
+      scenario==='tool'?{tokens:59,scope:'current',advice:'OK',edits:[]}:
+      scenario==='scope'?{tokens:87,scope:'exception',advice:'Expand write scope to offset.py'}:
+      {tokens:87,scope:'current',advice:'Use the signed product'}
+    res.writeHead(scenario==='failure'?503:200,{'Content-Type':'application/json'}).end(JSON.stringify(reply))
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeAllConnections();server.close()})
+  const {limits={},...settings}=options
+  const codex=scenario==='unauthorized'?undefined:{port:server.address().port,ms:scenario==='timeout'?300:3000,
+    account:scenario==='account'?'unavailable':'openai-codex'}
+  const f=reworkFixture(t,{passesAfter:2,...settings,limits:{...limits,codex}})
+  return {...f,received}
+}
+
+for(const [scenario,options,reason] of [
+  ['ordinary',{passesAfter:1},/WAIT_FINAL_APPROVAL/],
+  ['unauthorized',{},/Not preauthorized/],
+  ['account',{},/account not approved/],
+  ['budget',{budget:13400},/Codex 分析 · Task budget/],
+  ['pool',{limits:{pi:{pool:'shared'},pools:{shared:7400}}},/Codex 分析 · Shared period limit/],
+  ['ceiling',{max:1},/Formal rework limit 1/],
+  ['stalled',{stalled:1},/No progress limit 1/]
+])test('analysis-gate: '+scenario+' makes no analysis request',inDocker,async t=>{
+  const f=await analysisFixture(t,scenario,options)
+  const r=await f.start()
+  const status=statusText(r.run,origin)
+  assert.match(status,reason)
+  assert.equal(f.received.length,0)
+  const {state:s,all}=inspect(r.run,origin)
+  assert.equal(all.filter(e=>e.step==='codex-dispatched').length,0)
+  assert.equal(s.usage.codex,0)
+  const stopped=['ceiling','stalled'].includes(scenario)
+  assert.equal(f.sent.length,stopped||scenario==='ordinary'?2:3)
+  assert.equal(s.status,stopped?'FORMAL_FAILED':'WAIT_FINAL_APPROVAL',status)
+  console.log('ANALYSIS',scenario,r.run,s.status,s.usage.total,f.received.length)
+})
+
+for(const scenario of ['scope','failure','tool','timeout'])
+  test('analysis-gate: '+scenario+' preserves the original bill and cannot trigger Pi or another analysis',inDocker,async t=>{
+    const f=await analysisFixture(t,scenario)
+    const r=await f.start(),ref=r.run
+    const {state:s,all}=inspect(ref,origin)
+    assert.equal(f.received.length,1,r.detail)
+    const [{url,body,auth}]=f.received
+    assert.equal(url,'/analyze')
+    assert.equal(auth,undefined)
+    assert.deepEqual(Object.keys(body).sort(),['code','contract','failure'])
+    assert.deepEqual(body.failure,{test:f.id,assertion:f.assertion,output:'AssertionError: 9 != -6'})
+    assert.doesNotMatch(JSON.stringify(body),/unrelated|Bearer|# revision|test_positive|fixture|\\.scratch/)
+    assert.equal(s.formalReworks,1)
+    assert.equal(s.usage.pi,3000)
+    assert.equal(s.ptcSent,false)
+    assert.equal(s.merged,false)
+    assert.equal(all.filter(e=>e.step==='codex-dispatched').length,1)
+    const status=statusText(ref,origin)
+    if(scenario==='timeout'){
+      assert.equal(s.kind,'待对账')
+      assert.equal(s.usage.total,null)
+      assert(s.usage.inFlight>0)
+      assert.match(status,/codex-usage.json/)
+    }else{
+      assert.equal(s.usage.total,3000+({scope:87,failure:71,tool:59})[scenario])
+      assert.equal(s.usage.inFlight,0)
+      if(scenario==='scope'){
+        assert.equal(s.status,'EXCEPTION_REQUESTED',status)
+        assert.match(f.approvals.at(-1),/例外审批.*Codex.*offset\.py/s)
+        assert.equal(f.approvals.length,4)
+      }else assert.match(status,/Codex analysis failed/)
+    }
+    const signal=new AbortController().signal
+    for(const seal of [undefined,'0'.repeat(64)])await assert.rejects(resumeCommand({ref,seal},origin,signal,f.ops))
+    assert.equal(f.sent.length,2)
+    assert.equal(f.received.length,1)
+    console.log('ANALYSIS',scenario,ref,s.status,s.usage.total,f.received.length)
+  })
+
+test('analysis-gate: a new Pi estimate is reserved before considering analysis after restart',inDocker,async t=>{
+  const f=await analysisFixture(t,'quota',{fault:'interrupt',budget:15000})
+  await assert.rejects(f.start(),/Stopped in B/)
+  const file=join(runtime,'workspace/limits/demo-'+f.a.slug+'.json')
+  fs.writeFileSync(file,JSON.stringify({...JSON.parse(read(file)),pi:{estimateOutput:7000}}))
+  const ref=f.a.slug,signal=new AbortController().signal
+  const preview=await resumeCommand({ref},origin,signal,f.ops)
+  const status=await resumeCommand({ref,seal:preview.split(' ').at(-1)},origin,signal,f.ops)
+  assert.match(status,/Codex 分析 · Task budget: need \d+ available 6000/)
+  assert.equal(f.received.length,0)
+  assert.equal(f.sent.length,2)
+  console.log('ANALYSIS quota',inspect(ref,origin).state.run)
+})
+
+test('analysis-gate: receipt without advice waits; a verified unsealed decision resumes Pi only',inDocker,async t=>{
+  const f=await analysisFixture(t,'checkpoint',{fault:'analysis-checkpoint'})
+  await assert.rejects(f.start(),/Stopped before C/)
+  const {path:[,b,c],state:{run:ref}}=inspect(f.a.slug,origin)
+  assert.equal(f.received[0].body.code,'def scale(value: int, factor: int):\n\n    return value * factor')
+  // Present the durable states on either side of the advice write, before sealing the failed B.
+  fs.rmSync(c,{recursive:true})
+  for(const name of ['hashes.json','result.json'])fs.unlinkSync(join(b,name))
+  const journal=join(b,'events.jsonl'),answer=join(b,'analysis.json')
+  const lines=read(journal).trim().split('\n'),decision=read(answer)
+  const end=lines.findIndex(line=>JSON.parse(line).step==='analysis-received')
+  fs.writeFileSync(journal,lines.slice(0,end).join('\n')+'\n')
+  fs.unlinkSync(answer)
+  const signal=new AbortController().signal
+  assert.equal(inspect(ref,origin).state.kind,'待对账')
+  assert.equal(inspect(ref,origin).state.usage.total,3087)
+  const pending=await resumeCommand({ref},origin,signal,f.ops)
+  assert.match(pending,/codex analysis\.json/)
+  assert(!pending.includes(' approve '))
+  save(answer,decision)
+  fs.writeFileSync(journal,lines.slice(0,end+1).join('\n')+'\n')
+  const preview=await local.exec(process.execPath,['test-crash.mjs',ref,'preview'])
+  assert.equal(preview.code,0,preview.err)
+  assert.match(preview.out,/未发送的正式返工/)
+  const confirm=()=>resumeCommand({ref,seal:preview.out.trim().split(' ').at(-1)},origin,signal,f.ops,async()=>true)
+  assert.match(await confirm(),/WAIT_FINAL_APPROVAL/)
+  await assert.rejects(confirm())
+  assert.equal(JSON.parse(f.sent[2]).advice,'Use the signed product')
+  assert.equal(f.received.length,1)
+  assert.equal(inspect(ref,origin).state.usage.total,4821)
+  console.log('ANALYSIS checkpoint',ref)
+})
+
+test('analysis-gate: restart then another difficult failure and repeated confirmation still charge one analysis',inDocker,async t=>{
+  const f=await analysisFixture(t,'restart',{max:3,stalled:3,passesAfter:3,fault:'stop-after-analysis'})
+  await assert.rejects(f.start(),/Stopped during C/)
+  const {state:before}=inspect(f.a.slug,origin)
+  assert.equal(before.usage.total,4587)
+  assert.equal(before.formalReworks,2)
+  assert.equal(f.received.length,1)
+  assert.equal(JSON.parse(f.sent[2]).advice,'Use the signed product')
+  const signal=new AbortController().signal,ref=before.run
+  const preview=await resumeCommand({ref},origin,signal,f.ops)
+  assert.match(preview,/原票续验/)
+  const confirm=()=>resumeCommand({ref,seal:preview.split(' ').at(-1)},origin,signal,f.ops,async()=>true)
+  assert.match(await confirm(),/WAIT_FINAL_APPROVAL/)
+  await assert.rejects(confirm())
+  const {state:s,all}=inspect(ref,origin)
+  assert.equal(f.sent.length,4)
+  assert.equal(JSON.parse(f.sent[3]).advice,undefined)
+  assert.equal(f.received.length,1)
+  assert.equal(all.filter(e=>e.step==='codex-dispatched').length,1)
+  assert.deepEqual([s.usage.codex,s.usage.pi,s.usage.ptc,s.usage.total,s.formalReworks],[87,6000,234,6321,3])
+  console.log('ANALYSIS restart',ref,s.status,s.usage.total,f.received.length)
+})
 
 function returnedFixture(t,scenario){
   const mixed=scenario==='twice'||scenario==='shared'

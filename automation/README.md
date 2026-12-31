@@ -16,6 +16,7 @@
 | 单查中断恢复、并发防重和计费对账 | `node --test --test-name-pattern=recovery-gate test.mjs` | 只跑[原票回归](test.mjs)，不启动 Docker、DSH 或真实模型 |
 | 单查正式返工条件、停派和中断恢复 | `node --test-name-pattern=rework-gate test.mjs --docker` | 用真实开发容器和受控验收输出检查边界，不启动 DSH；不能替代 `node test-dsh.mjs` 的实际回归与请求核对 |
 | 单查退回、复审与超额 | `node --test-name-pattern=review-gate test.mjs --docker` | 不启动 DSH，注入旧回执、缺证、超额和中断；不能替代真实离线 PTC 会话与早退探针 |
+| 单查疑难分析、限额和防重 | `node --test-name-pattern=analysis-gate test.mjs --docker` | 本机模拟端点核对请求、超时和重启，不启动 DSH；不能替代 `node test-dsh.mjs` 的 Pi CLI 与正式验收 |
 
 **证据索引**只读各票最新一次记录（根目录或 `resume-N`）。逐项复算 `hashes.json` 中的文件摘要，核对结果所属运行编号和续验序号，输出可粘贴的 Markdown 表：运行编号、记录、项数、清单原始字节的 SHA-256。最新记录未完成或校验失败时不回退，保留其他有效行并退出 `1`；缺少编号或格式错误退出 `2`。索引不代表验收通过，也不替代原会话 `/paes-status` 对账或人工批准。
 
@@ -56,6 +57,14 @@
 默认 PTC 仅一次。完整 `demo` 开发票在开工前同时批准 `"rework":{"max":2}` 和 `"ptc":{"steps":2}`，才允许把独立 PTC 明确退回的具体问题、父摘要交回 Pi。复用同一正式返工额度与冻结测试，每个差异仍须批准。脱敏模式样例额外设置 `rework.reviewProbe` 为 `early-mode`：正常返回必须写模式，退回时在 A 上复现早退漏写，B 必须通过补测。见 [#10 离线验收](../docs/research/p0-06-verification.md)。
 
 `/paes-status` 保留已退回版本、范围、问题、局限和整票消耗。新版本复验通过才送独立新会话，复审带原问题，须同时回传本版补丁与 `verification.json` 的 SHA-256、覆盖和局限。同系列模型可能有共同盲点。结果不明先对账；补录须提供独立会话标识、用量和原结论，只核对对应的原始验收，不重新派发。二次退回、额度耗尽或证据不符均不放行。明确通过仅进入 `WAIT_FINAL_APPROVAL`，不自动交付。
+
+## 疑难返工的一次分析（#11）
+
+默认关闭。完整 `demo` 票可在开工前由维护者同时配置 `rework` 和 `codex`。例如在本机已受控的离线分析端点监听端口 18080 时，加入 `"rework":{"max":2,"stalled":2},"codex":{"port":18080,"ms":30000}`，同时给 Pi 留足整票步数。开工核对本票目的地、权限和费用。仅支持本机协议，不接入真实 Codex 登录或在线账单。模型不能指定地址；续验不能增加权限或更换端点。
+
+- 首次正式实现失败仍只交 Pi。已返工的不同候选又在同阶段、同用例发生可核实的实现失败，且未命中停止条件时，才考虑分析。先扣除必要评审和下一次 Pi 请求储备，再按任务、共享账户、费用和时限准入。未授权、账户不符或储备不足跳过分析；仍允许的普通返工照常进行。用 `/paes-status` 看原因。
+- 只向 `http://127.0.0.1:<port>/analyze` POST 目标文件、函数名与约定断言、获批的 `scale` 函数片段及本次失败用例、断言、必要错误行。不发完整契约、历史或其他文件。不携带凭据、不跟随重定向。应答为 `{"tokens":87,"scope":"current","advice":"建议"}`。只接受建议；`scope` 为 `exception` 时仅请求例外审批，即使受理也不直接扩权。原会话记录建议，Pi 修订、新差异审批、正式验收和独立评审不变。
+- 整票只占用一次派发机会，不重试。已知成功或失败用量计入原票；超时或用量不明时保留在途、等待对账。核对 `analysis-input.json`、`analysis.json` 和 `codex-usage.json`，不以新票或重发补证。见 [#11 离线验收](../docs/research/p0-07-verification.md)。
 
 ## 同票恢复（#8）
 

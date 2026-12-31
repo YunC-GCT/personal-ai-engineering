@@ -13,7 +13,7 @@
 | [DSH 工具](../../automation/dsh.mjs) | 任务与候选审批分开，额外读取也可能要求批准 | 契约授权范围内自动执行，提交原仓前再确认 |
 | [实施与验收适配](../../automation/development.mjs) | [#7](p0-03-verification.md) 用真实 Pi CLI 和离线提供方跑通 demo 自测、修复及独立验收；[#9](p0-05-verification.md) 增加预授权的正式测试失败返工。只授权片段的任务仍用单轮提案 | 用适用任务验证在线使用；不放宽隔离或授权 |
 | [恢复](../../automation/recovery.mjs) | [#8](p0-04-verification.md) 核对在途动作，从首个未完成步骤续验；[#10](p0-06-verification.md) 隔离样例可在退回后共享正式返工额度、复验并限次复审 | 真实工程效果和收费仍须单独核实 |
-| [预算与路径](../../automation/budget.mjs) | 整票软目标、在途、必要评审和共享池已纳入准入。真实 PTC 实付回执尚缺 | 按风险与已核实额度选择路径，维持全部必要验收 |
+| [预算与路径](../../automation/budget.mjs) | 整票软目标、在途、必要评审和共享池已纳入准入。[#11](p0-07-verification.md) 在本机模拟端点验证疑难返工的一次分析；真实 PTC 实付回执尚缺 | 按风险与已核实额度选择路径，维持全部必要验收 |
 | [最终交付](../../automation/delivery.mjs) | 满足条件后停在 `WAIT_FINAL_APPROVAL` | 经人确认后精确提交本地差异，核验并关闭原票 |
 
 ## 五组已确认决策
