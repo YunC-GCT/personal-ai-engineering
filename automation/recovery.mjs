@@ -5,6 +5,7 @@ import {app,runtime,inside,check,read,hash,clean,snapshotDigest,basisDigest,comp
 import {deliver,ticketLocation,scanTests} from './delivery.mjs'
 import {standardOps} from './ops.mjs'
 import {budgetPolicy,admit,settlementIssue} from './budget.mjs'
+import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
 import * as local from './adapters.mjs'
 import {idPattern,hex,safeFile,verifiedFile} from './evidence.mjs'
 import {count,bill,usageRows,events,receiptOf,unsentNames} from './usage.mjs'
@@ -40,6 +41,13 @@ function proofIssue(dir,basis){
     // Early archives predate event hashes. Never extend this exception to versioned contracts.
     if(c.version)required.push('events.jsonl')
     if(r.status!=='DISCUSSION')required.push('baseline.json')
+    if(r.failure){
+      file='failure.json'
+      required.push(file)
+      const failure=get(dir,file)
+      if(failure.version!==c.version||failure.digest!==r.digest||failure.kind!==r.failure||
+        failure.sha256!==map[failure.phase+'.log']||map['candidate.patch']!==r.digest)return file
+    }
     if(c.version && r.status==='WAIT_FINAL_APPROVAL'){
       required.push('verification.json','baseline.log','red.log','green.log','regression.log','review.json',
         'environment.json','candidate.patch','review-input.txt')
@@ -81,6 +89,28 @@ function proofIssue(dir,basis){
     }
     return file
   }
+}
+
+// A paid turn belongs to its own attempt. The parent patch cannot settle a later write-back.
+function latestCandidate(path,records,rework){
+  const index=path.findLastIndex(dir=>has(dir,'candidate.patch'))
+  const started=records.findLastIndex(list=>list.some(e=>e.step==='pi-dispatched'&&e.rework))
+  const dir=path[index]
+  let digest
+  if(dir)try{digest=hash(safeFile(inside(dir,'candidate.patch')))}catch{}
+  const stored={dir,digest,name:'candidate.patch',missing:!dir||started>index}
+  if(!rework||!stored.missing||started<0)return stored
+  const attempt=path[started],log=records[started]
+  const frozen=log.findLast(e=>e.step==='development-frozen')
+  const test=log.findLast(e=>e.step==='self-test')
+  if(!frozen?.cleaned||!test?.passed||frozen.digest!==test.checkpoint||log.some(e=>e.step==='candidate-frozen'))return stored
+  try{
+    const name='development-checkpoint-'+test.round+'.patch'
+    if(verifiedFile(attempt,'development.json',frozen.report)&&verifiedFile(attempt,name,frozen.digest)&&
+      verifiedFile(attempt,'development-self-test-'+test.round+'.log',test.feedback))
+      return {dir:attempt,name,digest:frozen.digest,frozen}
+  }catch{} // Missing evidence remains pending, never a reason to resubmit the parent.
+  return stored
 }
 
 export function inspect(ref,origin,active=false) {
@@ -128,14 +158,13 @@ export function inspect(ref,origin,active=false) {
       }else if(!unsent[i].has(name))
         pending.push({role,name,attempt:i})
     }
-  const candidateDir=path.findLast(d=>fs.existsSync(inside(d,'candidate.patch')))
-  let candidate=null
-  if(candidateDir){try{candidate=hash(safeFile(inside(candidateDir,'candidate.patch')))}catch{}}
+  const latest=latestCandidate(path,records,c.policy?.rework)
+  const candidate=latest.digest??null
   const anyReview=path.some(d=>fs.existsSync(inside(d,'review.json')))
   // A maintainer can file the missing write-back in the next revision file; that clears the claim.
   let filed=null
   try{filed=JSON.parse(safeFile(inside(runtime,'workspace/revisions/'+run+'-'+path.length+'.json')).toString('utf8'))}catch{}
-  if(settled.pi&&!pending.some(p=>p.role==='pi')&&!candidateDir&&!result&&!(filed?.edits?.length>1))
+  if(settled.pi&&!pending.some(p=>p.role==='pi')&&latest.missing&&!result&&(c.policy?.rework||!(filed?.edits?.length>1)))
     pending.push({role:'pi',name:'candidate.patch',attempt:path.length-1,missing:'回执已存但候选未回写'})
   if(settled.ptc&&!pending.some(p=>p.role==='ptc')&&!anyReview&&!result&&!filed?.review?.trim())
     pending.push({role:'ptc',name:'review.json',attempt:path.length-1,missing:'回执已存但评审结果未回写'})
@@ -144,7 +173,7 @@ export function inspect(ref,origin,active=false) {
   const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,
     detail:invalid&&result?'Missing or changed evidence: '+invalid:result?.detail,usage,
     native:c.native,selfTestRounds:result?.selfTestRounds??all.filter(e=>e.step==='self-test').length,
-    formalReworks:result?.formalReworks??0,lastSelfTest:all.findLast(e=>e.step==='self-test'),
+    formalReworks:result?.formalReworks??reworkProgress(all).count,lastSelfTest:all.findLast(e=>e.step==='self-test'),
     proof,dir:current,ticket,digest:result?.digest,candidate,merged:false,ptcSent}
   if(status==='WAIT_FINAL_APPROVAL'){
     const issue=settlementIssue(usage,policy)
@@ -152,12 +181,15 @@ export function inspect(ref,origin,active=false) {
   }
   const userStopped=records.at(-1).some(e=>e.step==='user-stopped')
   const granted=all.some(e=>e.step==='decision'&&e.granted===true)
-  const resumable=proof&&['BLOCKED','FORMAL_FAILED'].includes(state.status)&&state.ticket&&state.digest&&!state.ptcSent&&
+  const expired=c.policy?.rework&&(state.formalReworks||result?.pendingRework)&&Date.now()>=c.policy.rework.until
+  if(expired&&!state.ptcSent&&(result?.pendingRework||!result))state.detail='Formal rework deadline reached'
+  const resumable=proof&&(!c.policy?.rework||!result.failure||result.pendingRework)&&['BLOCKED','FORMAL_FAILED'].includes(state.status)&&state.ticket&&state.digest&&!state.ptcSent&&
     ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(state.phase)
   const interrupted=!result&&granted&&state.ticket
   state.kind=proof&&state.status==='WAIT_FINAL_APPROVAL'?'已完成':
     userStopped?'主动停止':active&&!result?'正在执行':
     pending.length||unknown?'待对账':
+    expired&&!state.ptcSent?'已停止':
     resumable||interrupted?'可以续跑':
     proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED'].includes(state.status)?'已停止':'未确认'
   state.pending=pending
@@ -168,7 +200,7 @@ export function inspect(ref,origin,active=false) {
     unknown?'用量待对账，对账前不派发':
     state.kind==='可以续跑'?(resumable?'确认摘要后可续验':'确认后可继续未发送或未完成的动作'):
     state.kind==='已停止'?'已阻塞；保留证据与诊断，禁止重复派发':'结案或证据未确认，禁止重复派发'
-  return {state,c,result,path,all}
+  return {state,c,result,path,all,latest,expired}
 }
 export function statusText(ref,origin,active=false){
   const {state:s}=inspect(ref,origin,active),u=s.usage
@@ -178,7 +210,7 @@ export function statusText(ref,origin,active=false){
       (s.lastSelfTest?' · 最近自测'+(s.lastSelfTest.passed?'通过':'失败')+(s.lastSelfTest.checkpoint?' · 已留检查点':''):'')]:[]),
     ...usageRows(u),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
-    s.digest?'SHA-256 '+s.digest:'无已确认补丁',
+    s.digest?'SHA-256 '+s.digest:s.candidate?'最近候选 SHA-256 '+s.candidate:'无已确认补丁',
     s.proof?'证据摘要一致，未合并。':'结案或证据未确认，禁止重复派发。',
     '状态 '+s.kind+' · 继续条件 '+s.hint,
     '待核对动作 '+pendingText(s.pending)]
@@ -203,8 +235,8 @@ function planEdits(dir,a,test,patch,changes){
   return {edits:all,...applyEdits(dir,a.files,test,all)}
 }
 
-async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
-  check(!result,'A recorded result has its own evidence; reconcile it first')
+async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,latest}){
+  check(!result||result.pendingRework&&s.proof,'A recorded result has its own evidence; reconcile it first')
   const dir=path.at(-1), root=path[0], attempt=path.length
   check(attempt<=9,'Too many attempts')
   const records=path.map(d=>has(d,'events.jsonl')?events(d):[])
@@ -225,6 +257,7 @@ async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
   check(approval?.granted===true,'Original approval missing, declined or expired')
   const ticketEvent=flat.find(e=>e.step==='ticket')
   check(ticketEvent?.ticket,'Ticket was never opened')
+  if(ticketEvent.contractHash)check(hash(safeFile(inside(root,'contract.json')))===ticketEvent.contractHash,'Original contract changed')
   check(c.run===s.run&&c.origin.session===origin.session,'Run binding changed')
   check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
   check(typeof c.version==='string'&&hex.test(c.version),'Contract version missing')
@@ -277,18 +310,21 @@ async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
     context:r.context??c.context,files:[...c.files,...(r.additionalFiles??[])],budget:accountCap}
   const test=validate(a)
   check(test===c.test,'Invalid test binding')
+  if(c.policy?.rework)check(!r.context&&!r.additionalFiles,'Formal rework scope is fixed')
   for(const name of a.context)check([...c.context.map(v=>v.split(':')[0]),...a.files].includes(name.split(':')[0]),'Context outside approved files')
   await local.checkDrift(a,baseline,test,signal)
   const src=rootFor(a.project)
   const policy=budgetPolicy(a,origin,c.policy,{development:c.native})
   check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
   const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
-  const candidateDir=path.findLast(d=>has(d,'candidate.patch'))
+  const candidateDir=latest.dir
   const verificationDir=path.findLast(d=>has(d,'verification.json'))
   const reviewDir=path.findLast(d=>has(d,'review.json'))
   const hasPiDispatch=dispatches.some(x=>x.e.step==='pi-dispatched')
   const hasPtcDispatch=dispatches.some(x=>x.e.step==='ptc-dispatched')
-  let patch='',digest='',edits,parent='',next,piInput,reviewText=null,ptcSettled=false
+  const progress=reworkProgress(flat)
+  const lastFailure=path.findLastIndex(d=>has(d,'failure.json'))
+  let patch='',digest='',edits,parent='',next,piInput,reviewText=null,ptcSettled=false,repair
   if(!hasPiDispatch){
     check(usage.pi===0&&!candidateDir&&!verificationDir&&!hasPtcDispatch,'Unexpected Pi evidence')
     next='pi'
@@ -299,11 +335,14 @@ async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
     admit({usage:()=>usage,policy},'pi',{input:Math.ceil(piInput.length/3),output:policy.pi.estimateOutput})
   }else{
     check(usage.pi>0,'Pi dispatch without settled usage')
-    const originalDigest=candidateDir?hash(safeFile(inside(candidateDir,'candidate.patch'))):''
+    const originalDigest=latest.digest??''
+    if(policy.rework&&latest.missing)
+      throw reconciliation('Pi 已派发，缺少新候选或通过自测的冻结证据。核对本轮原结果，不能重发或复验失败版。')
     if(r.parent!==undefined&&candidateDir)check(r.parent===originalDigest,'Revision has a different parent')
     let planned
     if(candidateDir){
-      planned=planEdits(src,a,test,read(inside(candidateDir,'candidate.patch')),r.edits??[])
+      if(c.policy?.rework)check(!r.edits?.length,'Cannot substitute a different rework candidate')
+      planned=planEdits(src,a,test,read(inside(candidateDir,latest.name)),r.edits??[])
       parent=originalDigest
     }else{
       if(!(Array.isArray(r.edits)&&r.edits.length>1))
@@ -313,7 +352,26 @@ async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
     }
     edits=planned.edits;patch=planned.patch;digest=hash(patch)
     if(!candidateDir)parent=digest
-    if(hasPtcDispatch){
+    if(policy.rework){
+      const frozen=latest.frozen??flat.findLast(e=>e.step==='candidate-frozen')
+      check(frozen&&frozen.digest===digest&&digest===originalDigest,'Rework candidate evidence changed')
+      check(protectedTests(baseline.manifest,test,planned.out.get(test))===progress.protectedDigest,'Protected tests changed')
+      parent=frozen.parent??null
+      if(progress.failed.has(digest)){
+        check(!hasPtcDispatch&&lastFailure>=0&&candidateDir===path[lastFailure],'Failed patch cannot be verified again')
+        const failed=path[lastFailure],report=get(failed,'failure.json')
+        check(proofIssue(failed,null)===null&&report.digest===digest&&report.version===c.version&&
+          report.protectedTests===progress.protectedDigest,'Rework failure evidence missing or changed')
+        const limit=reworkLimit(policy.rework,progress)
+        check(!limit,limit)
+        piInput=reworkInput(report)
+        admit({usage:()=>usage,policy},'pi',{input:Math.ceil(piInput.length/3),output:policy.pi.estimateOutput})
+        repair=planned.out
+        parent=digest;digest='';edits=undefined
+      }
+    }
+    if(repair)next='rework'
+    else if(hasPtcDispatch){
       check(!!candidateDir&&!!verificationDir,'PTC dispatch without verification evidence')
       ptcSettled=true
       const issue=settlementIssue(usage,policy)
@@ -328,6 +386,7 @@ async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
   if(next==='ptc')
     admit({usage:()=>usage,policy},'ptc',{input:Math.ceil((patch.length+context.length+c.contract.length)/3),output:policy.ptc.estimateOutput})
   const binding={policy,spent:usage.total,session:origin.session,run:s.run,attempt,parent,digest,next,
+    piInput:repair?hash(piInput):undefined,
     confirmed:records.at(-1).at(-1)?.step??'start',basis:basisDigest(dir),
     proofs:path.map(d=>has(d,'hashes.json')?hash(read(inside(d,'hashes.json'))):null),
     files:a.files,context:a.context,contextHash:hash(context),accountCap,note:r.note??'原票中断后恢复',
@@ -339,20 +398,24 @@ async function prepareInterrupted(ref,origin,signal,{s,c,result,path}){
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent?{exit:baseEvent.exit,sha256:baseEvent.sha256,tests:baseEvent.tests}:null,
     baselineLog,edits,pi:usage.pi,ptc:usage.ptc,note:r.note??'原票中断后恢复',approval:details,
-    source:dir,basis:binding.basis,piInput,ptcSettled,reviewText,interrupted:true,next,unsent:next==='pi'}
+    original:policy.rework?c:undefined,repair,source:dir,basis:binding.basis,piInput,ptcSettled,reviewText,
+    interrupted:true,next,unsent:next==='pi'||!!repair}
   return {a,patch,details,resume}
 }
 
 export async function prepare(ref,origin,signal){
-  const {state:s,c,result,path,all}=inspect(ref,origin)
-  if(!fs.existsSync(inside(path.at(-1),'hashes.json')))return prepareInterrupted(ref,origin,signal,{s,c,result,path})
+  const view=inspect(ref,origin)
+  const {state:s,c,result,path,all}=view
+  check(!view.expired||s.ptcSent,'Formal rework deadline reached')
+  if(result?.pendingRework||!has(path.at(-1),'hashes.json'))return prepareInterrupted(ref,origin,signal,view)
   check(s.usage.remaining===null||s.usage.remaining>0,'Task budget exhausted. New authorization required.')
   check(['BLOCKED','FORMAL_FAILED'].includes(s.status)&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
     ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(s.phase),'No confirmed pre-review checkpoint')
   check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
+  if(c.policy?.rework)check(!result.failure,'Formal rework stopped. No further dispatch.')
   const proposals=all.filter(e=>e.step==='pi-dispatched').length
   check(s.attempt<9&&s.usage.pi>0&&(c.native?
-    proposals>0&&all.filter(e=>e.step==='development-frozen').length===1:proposals===1),'Invalid proposal count')
+    proposals>0&&all.filter(e=>e.step==='development-frozen').length===1+reworkProgress(all).count:proposals===1),'Invalid proposal count')
   check(c.run===s.run&&c.origin.session===origin.session&&result.run===s.run&&
     result.dir===s.dir&&result.ticket===s.ticket&&result.digest===hash(safeFile(inside(s.dir,'candidate.patch'))),'Run binding changed')
   const root=path[0], attempt=s.attempt+1
@@ -378,6 +441,7 @@ export async function prepare(ref,origin,signal){
   const source=inside(revisionRoot,basename+'.json')
   const r=fs.existsSync(source)?JSON.parse(safeFile(source).toString('utf8')):{parent:s.digest,edits:[],note:'原差异，重新确认'}
   check(r.parent===s.digest&&typeof r.note==='string'&&r.note.length<=800,'Revision has a different parent')
+  if(c.policy?.rework)check(!r.context&&!r.additionalFiles&&!r.edits?.length,'Rework scope and candidate are fixed')
   clean(r.note)
   const accountCap=s.usage.cap
   const a={project:c.project,slug:c.slug,goal:c.goal,title:c.title,regression:c.regression,
@@ -401,7 +465,8 @@ export async function prepare(ref,origin,signal){
     digest,accountCap,note:r.note,review:'deepseek-account/deepseek-flash, once',regression:a.regression,basis}
   const seal=hash(JSON.stringify(binding))
   const details={...binding,seal}
-  return {a,patch,details,resume:{policy,history:path,run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
+  return {a,patch,details,resume:{policy,history:path,run:s.run,attempt,parent:c.policy?.rework?result.parent:s.digest,
+    original:c.policy?.rework?c:undefined,dir:inside(root,'resume-'+attempt),
     native:c.native,selfTestRounds:s.selfTestRounds,formalReworks:s.formalReworks,
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details,source:s.dir,basis}}
@@ -417,7 +482,7 @@ function reconcilingPreview(ref,origin,reason){
     '补齐成功后重新预览；确认前不发送任何请求，不自动重发。'].join('\n')
 }
 
-export async function resumeCommand(args,origin,signal,ops=standardOps){
+export async function resumeCommand(args,origin,signal,ops=standardOps,gate){
   let prepared
   try{prepared=await prepare(args.ref,origin,signal)}
   catch(error){
@@ -428,11 +493,12 @@ export async function resumeCommand(args,origin,signal,ops=standardOps){
   if(!args.seal){
     if(resume.interrupted){
       const stepText={pi:'继续原票未发送的 Pi 派发（沿用已批准的输入，基线不重复）',
+        rework:'仅派发未发送的正式返工，沿用失败用例、必要输出及父摘要，新补丁仍需确认',
         verification:'从最新候选重跑断网红绿与回归',ptc:'候选验收后向 DeepSeek PTC 发一次评审',
         'candidate-recovery':'补录候选后重跑断网红绿与回归','review-recovery':'补录评审结论后结案',
         finish:'依据已存评审记录结案'}[d.next]??d.next
       return [d.run+' 第 '+d.attempt+' 次原票续验，从首个未完成步骤恢复。原票不变。',
-        '原票 '+resume.ticket+' · 最近确认步骤 '+d.confirmed+' · 最新候选 '+(d.digest?'SHA-256 '+d.digest:'无'),
+        '原票 '+resume.ticket+' · 最近确认步骤 '+d.confirmed+' · 最新候选 '+(d.digest||d.parent?'SHA-256 '+(d.digest||d.parent):'无'),
         '待核对动作 无（在途动作已对账）',
         '用量 已用 '+d.spent+' / '+d.accountCap+' Token',
         '继续条件 '+stepText,
@@ -454,6 +520,6 @@ export async function resumeCommand(args,origin,signal,ops=standardOps){
   }
   check(hex.test(args.seal)&&args.seal===d.seal,'Unconfirmed or changed preview')
   signal.throwIfAborted()
-  const result=await deliver(a,()=>{throw Error('Unexpected grant')},signal,origin,ops,resume)
+  const result=await deliver(a,gate??(()=>false),signal,origin,ops,resume)
   return statusText(result.run,origin)
 }

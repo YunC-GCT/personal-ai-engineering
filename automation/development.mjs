@@ -9,15 +9,15 @@ import {rulesFor,scanTests} from './acceptance.mjs'
 const image='sha256:a630a63cdb314e2d138a2fca3e375e319e8568346ffafac5b980f888630ac4f1'
 const worker='65534:65534',owner='65533:65533'
 
-function inputs(request,code,manifest){
+function inputs(request,code,manifest,parent){
   const test=validate(request)
-  const writable=[...request.files,test]
+  const writable=parent?request.files:[...request.files,test]
   const files=new Map()
-  for(const f of new Set([...request.context,...writable])){
+  for(const f of new Set([...request.context,...request.files,test])){
     inside(code,f)
     check((f===test||sourceAllowed(request.project,f))&&f.endsWith('.py'),'Development needs explicit full Python modules')
     const text=Object.hasOwn(manifest,f)?clean(read(inside(code,f))):''
-    check(Object.hasOwn(manifest,f)?hash(text)===manifest[f]:writable.includes(f),
+    check(Object.hasOwn(manifest,f)?hash(text)===manifest[f]:writable.includes(f)||f===test,
       'Missing or changed development input')
     files.set(f,text)
   }
@@ -114,9 +114,9 @@ async function inspectBoundary(id,signal,docker){
   return environment
 }
 
-export async function develop({request,code,manifest,signal,docker=engine,lifetimeMs=110000,native=false,progress},driver){
+export async function develop({request,code,manifest,signal,docker=engine,lifetimeMs=110000,native=false,progress,parent},driver){
   signal?.throwIfAborted()
-  const scope=inputs(request,code,manifest)
+  const scope=inputs(request,code,manifest,parent)
   const stop=new AbortController()
   const lifetime=AbortSignal.timeout(Math.min(lifetimeMs,110000))
   signal=AbortSignal.any([signal,lifetime,stop.signal].filter(Boolean))
@@ -147,7 +147,8 @@ export async function develop({request,code,manifest,signal,docker=engine,lifeti
       }
     }
     const environment=await inspectBoundary(id,signal,docker)
-    const entries=[...scope.files].map(([f,text])=>[f,text,scope.writable.includes(f)])
+    // Seed the approved parent, but always export a complete patch against the original snapshot.
+    const entries=[...scope.files].map(([f,text])=>[f,parent?.get(f)??text,scope.writable.includes(f)])
     const setup=await run([...python,seed],JSON.stringify(entries),owner)
     check(setup.code===0,'Development setup failed')
     const tools=await piTools(run,scope,signal)
@@ -164,8 +165,8 @@ export async function develop({request,code,manifest,signal,docker=engine,lifeti
         check(Object.hasOwn(exported,path),'Missing development file')
         const after=clean(exported[path])
         hashes[path]=hash(after)
+        if(!scope.writable.includes(path))check(after===(parent?.get(path)??before),'Protected module changed')
         if(before===after)continue
-        check(scope.writable.includes(path),'Protected module changed')
         edits.push({path,before,after})
       }
       return {edits,snapshot:manifestDigest(hashes)}
@@ -202,6 +203,11 @@ export async function develop({request,code,manifest,signal,docker=engine,lifeti
         const content=[{type:'text',text:output}]
         if(observation.checkpointError)content.push({type:'text',text:'Cannot export an exact checkpoint. Check patch scope, size and line endings before finishing.'})
         return {content}
+      }
+      if(parent&&['edit','write'].includes(name)&&!scope.writable.includes(args.path)){
+        const error=Error('Scope violation: protected or unapproved rework path')
+        stop.abort(error)
+        throw error
       }
       const result=await tools(name,args)
       signal.throwIfAborted()

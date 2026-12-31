@@ -37,7 +37,8 @@ export function fromHost(tool,args,exec,ctx,counts) {
       if (!m || m.id!==id || done)return
       if (m.kind==='result') return finish(m.text)
       if(m.kind!=='ask')return
-      if(tool!=='paes_scope'&&tool!=='paes_delivery')return send({kind:'choice',nonce:m.nonce,granted:false})
+      if(tool!=='paes_scope'&&tool!=='paes_delivery'&&!(tool==='paes_resume'&&args.interactive&&args.seal))
+        return send({kind:'choice',nonce:m.nonce,granted:false})
       let outcome='unavailable'
       // Return a settled decision to the outer tool before its own deadline.
       const deadline=AbortSignal.timeout(360000)

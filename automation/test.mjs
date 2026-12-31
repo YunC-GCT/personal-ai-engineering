@@ -746,6 +746,200 @@ const changeScale=async(call,test)=>{
   await call('write',{path:test,content:'import unittest\nfrom scale import scale\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'})
 }
 
+// Real isolated development, controlled provider receipts and formal Docker output.
+function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30000}={}){
+  const a={...demo(),budget},test=validate(a)
+  withLimits(a,{rework:{max,stalled,until}})
+  t.after(()=>fs.unlinkSync(join(runtime,'workspace/limits/demo-'+a.slug+'.json')))
+  const controller=new AbortController(),sent=[],approvals=[],verified=[]
+  const id='test_negative (tests.test_scale.ExistingScale.test_negative)'
+  const assertion='self.assertEqual(scale(-2, 3), -6)'
+  const base=mockOps()
+  const ops={...base,
+    async piSession({prompt,call,authorize,settle}){
+      authorize(1200,hash(prompt))
+      sent.push(prompt)
+      settle({meta:{tokens:1500}})
+      if(sent.length===1)await changeScale(call,test)
+      else if(fault==='scope')await call('write',{path:test,content:'pass\n'})
+      else if(fault!=='duplicate'){
+        const current=toolText(await call('read',{path:'scale.py'}))
+        await call('write',{path:'scale.py',content:current.trimEnd()+'\n# revision '+sent.length+'\n'})
+      }
+      await call('self_test',{})
+      return {valid:true}
+    },
+    async verify(dir,args){
+      if(args.at(-1)!=='tests.test_scale')return base.verify(dir,args)
+      if(!sent.length)return {code:0,out:'',err:id+' ... ok\nRan 1 test in 0.01s\nOK'}
+      verified.push(hash(read(join(dir,'candidate.patch'))))
+      if(fault==='interrupt'&&sent.length===2&&!controller.signal.aborted){
+        controller.abort(Error('Stopped in B regression'))
+        controller.signal.throwIfAborted()
+      }
+      if(fault==='environment')return {code:125,err:'Docker unavailable',out:''}
+      if(fault==='daemon')return {code:1,err:'Cannot connect to the Docker daemon. Is the docker daemon running?',out:''}
+      if(fault==='output')throw Error('Output limit exceeded')
+      if(fault==='missing')return {code:1}
+      const err=id+' ... FAIL\nFAIL: '+id+'\nTraceback (most recent call last):\n'+
+        '  File "/code/tests/test_scale.py", line 8, in test_negative\n    '+assertion+
+        '\nAssertionError: 9 != -6\n\nRan 1 test in 0.01s\nFAILED (failures=1)'
+      return {code:1,out:'unrelated diagnostic: Bearer offline-only-000000000000',err,truncated:fault==='evidence'}
+    }}
+  const start=()=>deliver(a,async reason=>{
+    approvals.push(reason)
+    if(fault==='deadline'&&approvals.length===3)t.mock.method(Date,'now',()=>until)
+    if(fault==='history'&&approvals.length===4){
+      const file=join(inspect(a.slug,origin).path[0],'pi-usage-1.json')
+      const original=read(file)
+      fs.writeFileSync(file,JSON.stringify({tokens:1}))
+      t.after(()=>fs.writeFileSync(file,original))
+    }
+    return true
+  },controller.signal,origin,ops)
+  return {start,ops,a,approvals,sent,verified,id,assertion}
+}
+
+test('rework-gate: only a minimal verified assertion reaches fresh Pi; identical patch never returns to acceptance',inDocker,async t=>{
+  const f=reworkFixture(t,{fault:'duplicate'})
+  const r=await f.start()
+  assert.equal(f.sent.length,2,r.detail)
+  assert.deepEqual(JSON.parse(f.sent[1]),{parent:f.verified[0],test:f.id,assertion:f.assertion,output:'AssertionError: 9 != -6'})
+  assert.equal(f.verified.length,1)
+  assert.equal(f.approvals.length,2)
+  const {state:s,all}=inspect(r.run,origin)
+  assert.equal(all.filter(e=>e.step==='red-start').length,1)
+  assert.deepEqual([s.selfTestRounds,s.formalReworks,s.usage.pi,s.ptcSent],[2,1,3000,false])
+  assert.equal(s.candidate,f.verified[0])
+  assert.match(statusText(r.run,origin),/duplicate candidate/i)
+  await assert.rejects(prepare(r.run,origin))
+})
+
+for(const [name,limits,rounds,reason] of [
+  ['disabled',{max:0},0,/Formal rework limit 0/],
+  ['round ceiling',{max:2,stalled:3},2,/Formal rework limit 2/],
+  ['unchanged failure',{stalled:1},1,/No progress limit 1/],
+  ['expired',{until:1},0,/rework deadline/],
+  ['review reserve',{budget:10300},0,/Task budget/],
+  ['engine unavailable',{fault:'environment'},0,/environment/],
+  ['daemon unavailable',{fault:'daemon'},0,/environment/],
+  ['output limit',{fault:'output'},0,/evidence.*Output limit/],
+  ['truncated evidence',{fault:'evidence'},0,/evidence/],
+  ['missing evidence',{fault:'missing'},0,/evidence.*Missing formal output/],
+  ['protected test write',{fault:'scope'},1,/Scope violation/]
+])test('rework-gate: '+name+' stops before another dispatch and names the last candidate',inDocker,async t=>{
+  const f=reworkFixture(t,limits)
+  const r=await f.start()
+  const {state:s,all}=inspect(r.run,origin)
+  const text=statusText(r.run,origin)
+  assert.match(text,reason)
+  assert.equal(s.formalReworks,rounds)
+  assert.equal(f.sent.length,1+rounds)
+  assert.equal(s.usage.pi,1500*(1+rounds))
+  assert.equal(s.ptcSent,false)
+  assert.equal(s.kind,'已停止')
+  assert.equal(s.proof,true)
+  assert.equal(s.candidate,f.verified.at(-1))
+  assert(text.includes(s.candidate))
+  assert.equal(new Set(f.verified).size,limits.fault==='scope'?1:1+rounds)
+  assert.equal(all.filter(e=>e.step==='baseline-start').length,1)
+  assert.equal(all.filter(e=>e.step==='pi-dispatched').length,f.sent.length)
+  await assert.rejects(prepare(r.run,origin))
+  console.log('Rework',name,r.run,s.formalReworks,s.usage.pi,r.detail)
+})
+
+test('rework-gate: the exact deadline during B approval prevents review and a new resume',inDocker,async t=>{
+  const f=reworkFixture(t,{fault:'deadline'})
+  const r=await f.start()
+  assert.match(r.detail,/deadline reached/)
+  assert.equal(f.sent.length,2)
+  assert.equal(f.verified.length,1)
+  const {state:s}=inspect(r.run,origin)
+  assert.deepEqual([s.kind,s.ptcSent,s.formalReworks,s.usage.pi],['已停止',false,1,3000])
+  assert.notEqual(s.candidate,f.verified[0])
+  await assert.rejects(prepare(r.run,origin),/deadline reached/)
+})
+
+test('rework-gate: lowering the first receipt during C approval blocks acceptance and review',inDocker,async t=>{
+  const f=reworkFixture(t,{fault:'history'})
+  const r=await f.start()
+  assert.match(r.detail,/Earlier evidence changed/)
+  assert.equal(f.sent.length,3)
+  assert.equal(f.verified.length,2)
+  assert.equal(inspect(r.run,origin).state.ptcSent,false)
+})
+
+async function commandResume(f,allow){
+  const {attach}=await import('./host.mjs')
+  const child=fork(new URL('./test-crash.mjs',import.meta.url),[f.a.slug,'command',String(allow)],
+    {windowsHide:true,stdio:['ignore','ignore','inherit','ipc']})
+  return new Promise((resolve,reject)=>{
+    attach(child,deliver,()=>{},(args,who,signal,_,gate)=>
+      resumeCommand(args,{...who,simulation:true},signal,f.ops,gate))
+    child.on('error',reject)
+    child.on('message',message=>{if(message.commandResult)resolve(message.commandResult)})
+    child.once('close',code=>reject(Error('Resume command exited without a result: '+code)))
+  })
+}
+
+test('rework-gate: recover a sealed failure before dispatch and a frozen B before patch write-back',inDocker,async t=>{
+  const f=reworkFixture(t,{fault:'interrupt'})
+  await assert.rejects(f.start(),/Stopped in B/)
+  const {path,state:{run:ref}}=inspect(f.a.slug,origin)
+  const [first,second]=path
+  // Present the two durable crash snapshots separately, using only this isolated ticket.
+  const saved=join(fs.mkdtempSync(join(runtime,'temp','crash-')),'second')
+  fs.renameSync(second,saved)
+  try{
+    assert.equal(inspect(ref,origin).state.kind,'可以续跑')
+    const preview=await resumeCommand({ref},origin,new AbortController().signal,f.ops)
+    assert.match(preview,/未发送的正式返工/)
+    assert(preview.includes(hash(read(join(first,'candidate.patch')))))
+    assert.equal(f.sent.length,2)
+  }finally{fs.renameSync(saved,second);fs.rmdirSync(join(saved,'..'))}
+  const journal=join(second,'events.jsonl'),snapshot=read(journal).split('\n')
+  fs.writeFileSync(journal,snapshot.slice(0,snapshot.findIndex(line=>line.includes('\"development-frozen\"'))+1).join('\n')+'\n')
+  for(const name of ['candidate.patch','red.log','green.log'])fs.unlinkSync(join(second,name))
+  const mid=inspect(ref,origin).state
+  assert.equal(mid.kind,'可以续跑')
+  assert.equal(mid.candidate,f.verified[1])
+  const result=await commandResume(f,false)
+  assert.match(result.text,/Approval declined/)
+  assert.equal(result.approvals,1)
+  assert.equal(f.sent.length,3,'Only C may be dispatched after B fails')
+  assert.deepEqual(f.verified,[f.verified[0],mid.candidate,mid.candidate])
+  assert.equal(inspect(ref,origin).state.ptcSent,false)
+})
+
+test('rework-gate: interrupt B, resume on the original ticket and use only the remaining round',inDocker,async t=>{
+  const f=reworkFixture(t,{fault:'interrupt',stalled:3})
+  await assert.rejects(f.start(),/Stopped in B/)
+  const before=inspect(f.a.slug,origin)
+  const ref=before.state.run,signal=new AbortController().signal
+  assert.deepEqual([before.state.kind,before.state.formalReworks,before.state.usage.pi],['主动停止',1,3000])
+  const preview=await resumeCommand({ref},origin,signal,f.ops)
+  assert(preview.includes(f.verified[1]))
+  assert.equal(f.sent.length,2)
+  const {text:after,approvals}=await commandResume(f,true)
+  assert.equal(approvals,1,after)
+  assert.match(after,/Formal rework limit 2/)
+  const {state:s,all,path}=inspect(ref,origin)
+  assert.deepEqual([s.selfTestRounds,s.formalReworks,s.usage.pi,s.usage.inFlight,s.ptcSent],[3,2,4500,0,false])
+  assert.equal(s.proof,true)
+  assert.equal(f.sent.length,3)
+  assert.equal(all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(all.filter(e=>e.step==='baseline-start').length,1)
+  const reports=path.filter(dir=>fs.existsSync(join(dir,'failure.json'))).map(dir=>JSON.parse(read(join(dir,'failure.json'))))
+  assert.deepEqual(reports.map(x=>x.digest),[f.verified[0],f.verified[1],f.verified[3]])
+  assert.deepEqual(reports.map(x=>x.parent),[null,f.verified[0],f.verified[1]])
+  assert.equal(new Set(reports.map(x=>x.version)).size,1)
+  assert.equal(new Set(reports.map(x=>x.protectedTests)).size,1)
+  for(const report of reports)assert.deepEqual(report.rules,reports[0].rules)
+  assert.equal(JSON.parse(f.sent[2]).parent,f.verified[1])
+  await assert.rejects(prepare(ref,origin))
+  console.log('Rework interrupted',ref,s.formalReworks,s.usage.pi)
+})
+
 test('Pi development SDK delegates search, read, edit, write and self-test, exporting only approved files',inDocker,async()=>{
   const before=read(join(rootFor('demo'),'scale.py'))
   let newTest

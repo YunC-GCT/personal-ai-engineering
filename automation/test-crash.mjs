@@ -8,6 +8,24 @@ import {read} from './projects.mjs'
 import * as local from './adapters.mjs'
 
 const [slug,at,seal]=process.argv.slice(2)
+if(at==='command'){
+  const {apply}=await import('./commands.mjs')
+  let resume,approvals=0
+  apply({commands:{register:cmd=>{if(cmd.name==='paes-resume')resume=cmd.handler}},
+    sessionProjections:{getProjections:()=>({values:{tokenUsage:{uncachedInputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0}}})},
+    approval:{request:async req=>{
+      if(req.toolName!=='paes_resume'||!req.reason.includes('candidate.patch'))return 'rejected'
+      approvals++
+      return seal==='true'?'allowed-once':'rejected'
+    }}})
+  const command=rawInput=>resume({agent:{session:{id:'isolated-offline-test'}},commandId:'cmd-resume',
+    signal:new AbortController().signal,rawInput})
+  const preview=await command(slug)
+  const line=preview.text.split('\n').at(-1)
+  const result=line.startsWith('/paes-resume ')?await command(line.slice('/paes-resume '.length)):preview
+  process.send({commandResult:{text:result.text,approvals}},()=>process.exit(0))
+  await new Promise(()=>{})
+}
 const hang=()=>{process.send({ready:true});return new Promise(()=>{})}
 const ops={
   checkLocal:async()=>at==='preflight'?hang():{mock:true,imageTest:local.testImage,compose:local.testPolicy},

@@ -8,7 +8,7 @@ import {filesOf} from './adapters.mjs'
 import {deliver} from './delivery.mjs'
 import {statusText,resumeCommand} from './recovery.mjs'
 
-export function attach(child, run=deliver, ready=()=>{}) {
+export function attach(child, run=deliver, ready=()=>{}, resume=resumeCommand) {
   let busy
   const send=m=>{if(child.connected)child.send(m,e=>{if(e)busy?.abort.abort()})}
   const abort=()=>{
@@ -51,7 +51,7 @@ export function attach(child, run=deliver, ready=()=>{}) {
         (origin.tokens===null || (Number.isSafeInteger(origin.tokens)&&origin.tokens>=0)),'Invalid DSH call')
       if(tool==='paes_resume'){
         check(args.interactive===true&&/^cmd-/.test(origin.call)&&origin.accounting==='session','Only direct DSH human commands may resume')
-        return done(await resumeCommand(args,origin,signal))
+        return done(await resume(args,origin,signal,undefined,gate))
       }
       rootFor(args.project)
       if(tool==='paes_scope'){

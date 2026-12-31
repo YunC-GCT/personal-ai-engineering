@@ -11,6 +11,8 @@ export function apply(ctx){
   check(['root','ptc'].includes(which) && process.env.DSH_HOME.startsWith(join(runtime,'temp','fixture-'))
     && process.env.DSH_HOME.endsWith(which),'Test profiles only')
   const task=demo()
+  const rework=process.env.PAES_TEST_SCENARIO==='rework'
+  const expectedApprovals=rework?3:2
   let n=0,approvals=0,scope=false,agent
   // Headless has no Web command bar. Exercise its registered handlers with the actual root session and IPC.
   const handlers=new Map()
@@ -25,7 +27,11 @@ export function apply(ctx){
     }
     if(!scope||req.toolName!=='paes_delivery'||req.callId!=='fixture-call')return 'rejected'
     if(++approvals===1 && req.reason.includes('demo / '+task.slug))return 'allowed-once'
-    if(approvals===2 && req.reason.includes('tests/test_'+task.slug.replace('-','_')+'.py'))return 'allowed-once'
+    const digest=req.reason.match(/SHA-256 ([a-f0-9]{64})\n/)?.[1]
+    if(approvals>=2&&approvals<=expectedApprovals&&digest&&req.reason.includes('tests/test_'+task.slug.replace('-','_')+'.py')){
+      process.stderr.write('FIXTURE PATCH '+digest+'\n')
+      return 'allowed-once'
+    }
     return 'rejected'
   })
   class Fixture extends LlmAdapter {
@@ -52,12 +58,13 @@ export function apply(ctx){
         }else{
           const query=()=>handlers.get('paes-status')({agent,rawInput:task.slug,commandId:'cmd-status',signal:new AbortController().signal})
           const status=await query()
-          check(status.kind==='success'&&status.text.includes('累计 513 / 30000')&&
-            status.text.includes('在途 0 · 必要储备 0 · 新工作可用 29487')&&
-            status.text.includes('开发自测 2 轮 · 正式返工 0 次')&&status.text.includes('WAIT_FINAL_APPROVAL')&&
+          const total=rework?759:513
+          check(status.kind==='success'&&status.text.includes(`累计 ${total} / 30000`)&&
+            status.text.includes(`在途 0 · 必要储备 0 · 新工作可用 ${30000-total}`)&&
+            status.text.includes(`开发自测 2 轮 · 正式返工 ${rework?1:0} 次`)&&status.text.includes('WAIT_FINAL_APPROVAL')&&
             (await query()).text===status.text,'Read-only command failed')
-          process.stderr.write('FIXTURE STATUS 513\n')
-          text=content.includes('WAIT_FINAL_APPROVAL') && approvals===2?'fixture-ok':'fixture-failed'
+          process.stderr.write('FIXTURE STATUS '+total+'\n')
+          text=content.includes('WAIT_FINAL_APPROVAL') && approvals===expectedApprovals?'fixture-ok':'fixture-failed'
         }
         yield {type:'block-start',index:0,blockType:'text'}
         yield {type:'text-delta',index:0,text}

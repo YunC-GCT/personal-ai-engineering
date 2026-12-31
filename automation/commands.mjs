@@ -1,7 +1,7 @@
 // DSH Web human commands have no model turn. Only typed commands can submit a reviewed revision.
 import {fromHost,meter} from './dsh.mjs'
 export const name='paes-session-commands'
-export const inject=['commands','sessionProjections']
+export const inject=['commands','sessionProjections','approval']
 export function apply(ctx){
   for (const name of ['paes-status','paes-resume']){
     const status=name==='paes-status'

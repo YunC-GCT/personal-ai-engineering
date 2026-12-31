@@ -15,10 +15,18 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
   const supplied=fs.existsSync(file)
   if(!supplied&&approved)return approved
   const config=supplied?JSON.parse(read(file)):{}
-  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc'])
+  keys(config,['session','until','reserve','pools','windows','funds','pi','ptc','rework'])
   if(supplied)check(config.session===origin.session&&count(config.until),'Unbound budget snapshot')
   const policy={reserve:reviewReserve,funds:0,pools:{},windows:{},...config}
   delete policy.session
+  if(config.rework!==undefined){
+    keys(config.rework,['max','stalled','until'])
+    const {max,stalled=2,until=config.until}=config.rework
+    check(development&&a.project==='demo'&&count(max)&&max<=9&&count(stalled)&&stalled>0&&
+      count(until)&&until<=config.until,'Invalid formal rework authorization')
+    policy.rework={max,stalled,until}
+  }
+  if(approved)check(JSON.stringify(policy.rework)===JSON.stringify(approved.rework),'Formal rework authorization changed')
   check(count(policy.reserve)&&policy.reserve>0&&count(policy.funds)&&policy.pools&&
     typeof policy.pools==='object'&&!Array.isArray(policy.pools)&&
     Object.entries(policy.pools).every(([k,n])=>validName(k)&&count(n)),'Invalid budget or quota')

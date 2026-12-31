@@ -58,6 +58,63 @@ export function targetFailures(result,module,rules){
   return failures
 }
 
+// Only a direct assertion in the named demo TestCase can be sent back to Pi.
+function pinnedAssertion(text,line,suite,method){
+  const lines=text?.split(/\r?\n/)
+  if(!lines?.[line-1])return
+  let owner,test
+  for(let i=0;i<line-1;i++){
+    const row=lines[i]
+    if(!row.trim()||row.trimStart().startsWith('#'))continue
+    if(/^\S/.test(row)){
+      owner=/^class (\w+)\(unittest\.TestCase\):\s*$/.exec(row)?.[1]
+      test=undefined
+    }else if(/^    \S/.test(row))test=/^    def (\w+)\(self\):\s*$/.exec(row)?.[1]
+  }
+  if(owner===suite&&test===method&&/^        \S/.test(lines[line-1]))return lines[line-1].trim()
+}
+
+export function formalFailure(result,label,expected,rules,source){
+  const evidence={kind:'evidence'}
+  if(![0,1].includes(result.code)||/Cannot connect to the Docker daemon|error during connect|Error response from daemon/i.test(result.err)||
+    /^ERROR: |^test\S* \([^)]+\) .*\.{3} ERROR\s*$/m.test(result.err))
+    return {kind:'environment'}
+  if(result.code!==1||!rules.probe||rules.artifacts.length||!['green','regression'].includes(label)||
+    !expected?.length)return evidence
+
+  // Check the whole transcript for conflicting results, but require all proof on stderr.
+  let ids
+  try{ids=scanTests(result,true)}catch{return evidence}
+  if(ids.length!==expected.length)return evidence
+  const lines=result.err.split(/\r?\n/).filter(s=>s&&!/^(?:=+|-+| *Container \S+ (?:Creating|Created|Starting|Started) *)$/.test(s))
+  if(lines.length!==ids.length+7)return evidence
+  const [header,trace,frame,statement,output,count,summary]=lines.slice(-7)
+  if(trace!=='Traceback (most recent call last):'||!/^Ran \d+ tests? in \d+(?:\.\d+)?s$/.test(count)||
+    summary!=='FAILED (failures=1)')return evidence
+  const failure=/^FAIL: ((test_\w+) \((tests\.test_\w+)\.([A-Za-z_]\w*)(?:\.\2)?\))$/.exec(header)
+  if(!failure)return evidence
+  const [,test,method,module,suite]=failure
+  const pending=new Set(expected)
+  for(let i=0;i<ids.length;i++){
+    const status=lines[i]
+    if(status===test+' ... FAIL'){
+      if(!pending.delete(test))return evidence
+    }else if(!status.endsWith(' ... ok')||!pending.delete(status.slice(0,-7)))return evidence
+  }
+  const path=module.replaceAll('.','/')+'.py'
+  const location=/^  File "([^"]+)", line ([1-9]\d*), in (\w+)$/.exec(frame)
+  if(!location||location[1]!=='/code/'+path||location[3]!==method)return evidence
+  const target=module+'.'+suite+'.'+method
+  if(label==='regression'&&!rules.regression.some(id=>target===id||target.startsWith(id+'.')))return evidence
+  const assertion=pinnedAssertion(source(path),Number(location[2]),suite,method)
+  if(!assertion||statement!=='    '+assertion||
+    label==='green'&&(method!==rules.redTest||assertion!==rules.redAssertion))return evidence
+  const equal=/^self\.assertEqual\(scale\(-?\d{1,12}, *-?\d{1,12}\), *(-?\d{1,12})\)$/.exec(assertion)
+  const mismatch=/^AssertionError: (-?\d{1,12}) != (-?\d{1,12})$/.exec(output)
+  if(!equal||!mismatch||equal[1]!==mismatch[2]||Number(mismatch[1])===Number(mismatch[2]))return evidence
+  return {kind:'implementation',feedback:{test,assertion,output}}
+}
+
 export function verifiedArtifacts(result,expected){
   const lines=result.out.split(/\r?\n/).filter(v=>v.startsWith('PAES_ARTIFACTS '))
   check(result.code===0&&lines.length===1,'Required artifact missing or unverifiable')

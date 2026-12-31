@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import {join,dirname} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,applyEdits,excerpt,manifestDigest,snapshotDigest,basisDigest} from './projects.mjs'
-import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.mjs'
+import {rulesFor,scanTests,targetFailures,verifiedArtifacts,formalFailure} from './acceptance.mjs'
+import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
 export {scanTests}
 import {develop} from './development.mjs'
 import {bill,events} from './usage.mjs'
@@ -106,7 +107,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
   fs.mkdirSync(code);fs.mkdirSync(checks)
   let phase='prepare',ticket,digest,review,baseline,approvedTicket,approvedSpec
   let selfTestRounds=resume?.selfTestRounds??0, formalReworks=resume?.formalReworks??0
-  let native=false,formalFailed=false
+  const repair=resume?.repair
+  let native=false,formalFailed=false,failure
   const proofs=new Map()
   const record=(name,data)=>{
     const path=inside(dir,name)
@@ -141,16 +143,18 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     check(granted===true,'Approval declined or unavailable')
     signal?.throwIfAborted()
   }
-  const finish=(status,detail)=>{
+  const finish=(status,detail,continuing=false)=>{
     try{log(status,{phase})}catch{
       status='BLOCKED'
       detail='Changed evidence: events.jsonl'
     }
-    const result={run,status,phase,detail,dir,ticket,digest,usage,review:review?.verdict,origin,merged:false,
+    const result={run,status,phase,detail,dir,ticket,digest,lastCandidate:digest??resume?.parent,
+      usage,review:review?.verdict,origin,merged:false,
       evidenceMode:origin.simulation?'offline-fixture':a.project==='demo'?'demo':'project',
-      attempt:resume?.attempt??0,parent:resume?.parent,selfTestRounds,formalReworks}
+      attempt:resume?.attempt??0,parent:resume?.parent,selfTestRounds,formalReworks,failure:failure?.kind,
+      pendingRework:continuing&&status==='FORMAL_FAILED'}
     if(ticket && sameTicket()) {
-      const updated=read(ticket).replace('Status: claimed','Status: ready-for-human')
+      const updated=continuing?read(ticket):read(ticket).replace('Status: claimed','Status: ready-for-human')
       const note='\n'+new Date().toISOString()+' · '+status+' · '+phase+(resume?' · 续验 '+resume.attempt:'')+
         '\n\n'+(digest?'补丁 SHA-256 '+digest+'\n\n':'')+
         (native||resume?.native||formalReworks?`开发自测 ${selfTestRounds} 轮 · 正式返工 ${formalReworks} 次。详见运行证据。\n\n`:'')+
@@ -184,10 +188,14 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     const locked=hash(fs.readFileSync(compose))
     if(resume)check(resume.initial===initial && resume.trusted===trusted && resume.locked===locked &&
       baseline.base===resume.base,'Original snapshot or test policy changed')
+    // Budget and stop decisions consume the whole history, not just the immediate parent.
+    const history=resume?.original?resume.history.map((dir,i,dirs)=>[dir,
+      i===dirs.length-1?resume.basis:JSON.parse(read(inside(dirs[i+1],'approval.json'))).basis]):[]
     const verifyInputs=expected=>{
       unchanged()
       signal?.throwIfAborted()
       if(ticket)check(sameTicket(),'Ticket changed')
+      for(const [dir,basis] of history)check(basisDigest(dir)===basis,'Earlier evidence changed')
       for(const [name,digest] of proofs){
         const path=inside(dir,name)
         check(fs.existsSync(path)&&hash(fs.readFileSync(path))===digest,'Changed evidence: '+name)
@@ -213,16 +221,23 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       (!origin.simulation||ops!==standardOps)
     const development=native||fixedDriver
     const policy=resume?.policy??budgetPolicy(a,origin,undefined,{development:native})
-    const version=hash(JSON.stringify({development,native,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
+    if(repair)check(native,'Formal rework requires isolated Pi development')
+    const version=resume?.original?.version??hash(JSON.stringify({development,native,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
     const scope='断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。'
-    const toolScope=native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope:
+    const toolScope=native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope+
+      (policy.rework?'\n仅正式验收证实实现缺陷后可另开隔离 Pi 会话，交回失败用例、必要输出与父摘要。仅改获批实现，冻结测试不变，每个新差异仍须批准。正式返工限制 '+JSON.stringify(policy.rework):''):
       fixedDriver?'\n离线 Pi SDK 工具使用 Shell 自测。'+scope:''
-    const contract=spec(a,test,baseline.base,run,version,native)+toolScope+(resume?
-      '\n本票续验 '+resume.attempt+(resume.edits?.length?'，复用已有 Pi 候选，禁止重派。':'，继续原票未完成的 Pi 派发。')+resume.note:'')
+    const contract=resume?.original?.contract??(spec(a,test,baseline.base,run,version,native)+toolScope+(resume?
+      '\n本票续验 '+resume.attempt+(resume.edits?.length?'，复用已有 Pi 候选，禁止重派。':'，继续原票未完成的 Pi 派发。')+resume.note:''))
     const piInput=resume?.piInput??(resume?'':development?clean(contract+(native?'\nRun self_test on '+test+' and act on the actual result. After it passes, finish without changing files.':'')+'\n'+material):clean(piRequest(contract,material,test)))
     record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,
       piInput:hash(piInput),contract})
     const paths=[...(resume?.history??[]),dir]
+    const progress=()=>reworkProgress(paths.flatMap(events))
+    if(repair){
+      check(hash(piInput)===resume.approval.piInput,'Rework input changed')
+      record('pi-input.txt',piInput)
+    }
     const ledger={policy,signal,usage:()=>bill(paths,paths.map(events),origin,a.budget,policy.reserve),
       log,record:(name,meta)=>{
         record(name,meta)
@@ -255,18 +270,39 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       ticket=openTicket(a,run,baseline.base,test,contract)
       approvedTicket=hash(fs.readFileSync(ticket))
       approvedSpec=hash(fs.readFileSync(inside(ticketLocation(a),'spec.md')))
-      log('ticket',{ticket,version})
+      log('ticket',{ticket,version,contractHash:proofs.get('contract.json')})
     }
     phase='preflight'
     const env=await ops.checkLocal(signal,!!resume)
     record('environment.json',env)
     const summary={}
+    let regression
+    const failed=(label,result,reason)=>{
+      formalFailed=true
+      const expected=label==='regression'?regression:summary.red?.tests
+      failure=result?formalFailure(result,label,expected,rules,path=>
+        path===test||a.context.includes(path)?read(inside(code,path)):undefined):
+        {kind:reason.message==='Output limit exceeded'?'evidence':'environment'}
+      throw reason
+    }
+    const verify=async args=>{
+      try{return await ops.verify(dir,args,signal)}
+      catch(error){
+        if(phase!=='baseline'&&!signal?.aborted)failed(phase,null,error)
+        throw error
+      }
+    }
     async function tests(label,ids,expected,red=false) {
       phase=label
       verifyInputs(expected);log(label+'-start')
       const needArtifacts=label==='green'&&rules.artifacts.length>0
       const args=needArtifacts?['/checks/verify_artifacts.py',ids[0],...rules.artifacts]:['-m','unittest','-v',...ids]
-      const result=await ops.verify(dir,args,signal)
+      const result=await verify(args)
+      if(label!=='baseline'&&(!result||typeof result.err!=='string'||typeof result.out!=='string')){
+        formalFailed=true
+        failure={kind:'evidence'}
+        throw Error('Missing formal output')
+      }
       const logText=result.err+'\n'+result.out
       record(label+'.log',logText)
       verifyInputs(expected)
@@ -276,10 +312,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
         seen=scanTests(result,red)
         if(red)failures=targetFailures(result,ids[0],rules)
       }catch(error){
-        if(label!=='baseline'){
-          formalFailed=true
-          log('formal-failed',{phase:label,exit:result.code,sha256:hash(logText)})
-        }
+        if(label!=='baseline')failed(label,result,error)
         throw error
       }
       summary[label]={source:'executed',exit:result.code,tests:seen,sha256:hash(logText)}
@@ -293,7 +326,6 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       log(label,summary[label])
       return seen
     }
-    let regression
     if(resume?.baseline){
       regression=resume.baseline.tests
       summary.baseline={source:'reused',exit:0,tests:regression,sha256:resume.baseline.sha256}
@@ -312,9 +344,9 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
         const timeout=new AbortController()
         const limit='Development time limit. No further dispatch.'
         const ms=Math.min(policy.pi.ms,110000)
-        const progress=(step,data,detail)=>{
+        const onProgress=(step,data,detail)=>{
           if(step==='self-test'){
-            selfTestRounds=data.round
+            selfTestRounds++
             record('development-self-test-'+data.round+'.log',detail.output)
             if(detail.patch){
               record('development-checkpoint-'+data.round+'.patch',detail.patch)
@@ -324,7 +356,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
           log(step,data)
         }
         const developmentSignal=AbortSignal.any([signal,timeout.signal].filter(Boolean))
-        const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:developmentSignal,native,progress},
+        const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:developmentSignal,
+          native,progress:onProgress,parent:repair},
           async(call,_test,active)=>{
             let tries=0,result
             try{
@@ -342,8 +375,11 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
                       }
                       check(performance.now()<expires,limit)
                       check(turn<policy.pi.steps,'Agent step limit. Seek approval.')
+                      if(repair)check(Date.now()<policy.rework.until,'Formal rework deadline reached')
+                      const rework=repair&&!turn?formalReworks+1:undefined
                       pending=openDispatch(ledger,'pi',{input,output:policy.pi.estimateOutput},
-                        {receipt:'pi-usage-'+(turn+1)+'.json',input:digest})
+                        {receipt:'pi-usage-'+(turn+1)+'.json',input:digest,rework})
+                      if(rework)formalReworks=rework
                       turn++
                     },
                     settle:result=>pending.settle(result)})
@@ -367,9 +403,10 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
               return result
             }finally{clearTimeout(timer)}
           })
-        record('development.json',{...report,turns:turn,parent:{base:baseline.base,snapshot:initial},stop:receipt.reason})
+        record('development.json',{...report,turns:turn,parent:{base:baseline.base,snapshot:initial,digest:resume?.parent},stop:receipt.reason})
         check(receipt.valid,receipt.reason)
-        log('development-frozen',{digest:report.digest,container:report.environment.id,cleaned:true})
+        log('development-frozen',{digest:report.digest,container:report.environment.id,cleaned:true,
+          parent:resume?.parent,report:proofs.get('development.json')})
         developmentDigest=report.digest
         proposed=edits
       }else{
@@ -388,60 +425,94 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       verifyInputs(initial)
     }
     const {out,patch,prior}=applyEdits(code,a.files,test,proposed)
-    await local.checkImports(baseline.manifest,prior,out,signal)
-    verifyInputs(initial)
-    digest=hash(patch)
-    if(development)check(developmentDigest===digest,'Development candidate changed')
-    if(resume){
-      if(resume.approval.digest)check(digest===resume.approval.digest,'Continuation patch changed')
-      if(resume.parent&&digest!==resume.parent)formalReworks++
+    const protectedDigest=protectedTests(baseline.manifest,test,out.get(test))
+    const proposedDigest=hash(patch)
+    if(development)check(developmentDigest===proposedDigest,'Development candidate changed')
+    if(resume?.approval.digest)check(proposedDigest===resume.approval.digest,'Continuation patch changed')
+    if(policy.rework){
+      const previous=progress()
+      check(!previous.protectedDigest||previous.protectedDigest===protectedDigest,'Protected tests changed')
+      check(!previous.failed.has(proposedDigest),'Duplicate candidate. No progress. No further dispatch.')
     }
-    record('candidate.patch',patch)
+    await local.checkImports(baseline.manifest,prior,out,signal)
     await local.patchCheck(code,patch,signal)
+    verifyInputs(initial)
+    digest=proposedDigest
+    if(!repair&&resume?.parent&&digest!==resume.parent&&!resume.original)formalReworks++
+    record('candidate.patch',patch)
+    log('candidate-frozen',{digest,parent:resume?.parent,protectedTests:protectedDigest})
     check(usage.pi>0,'Missing Pi usage')
     phase='review-budget'
     if(!resume?.ptcSettled)admit(ledger,'ptc',estimate(patch+material+contract,policy.ptc.estimateOutput))
     phase='code-approval'
-    if(!resume)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
+    if(!resume||resume.unsent&&policy.rework)await ask('批准在断网 Docker 运行该差异并向独立 DeepSeek PTC 发一次审查请求？\n'+
       '先检查补丁 '+join(dir,'candidate.patch')+'\nSHA-256 '+digest+'\n修改 '+[...out.keys()].join(', ')+
       '\n外发范围为上述已批契约和片段、此补丁、测试 ID 与结果摘要。已知用量 '+ledger.usage().known+' / '+a.budget+
       '，费用另计。禁止合并。\n'+patch.slice(0,1100)+(patch.length>1100?'\n…完整差异见本地文件':''))
     const guard=async expected=>{
       await local.checkDrift(a,baseline,test,signal)
       verifyInputs(expected)
+      if(policy.rework&&formalReworks&&!resume?.ptcSettled&&phase!=='ptc')
+        check(Date.now()<policy.rework.until,'Formal rework deadline reached')
     }
     await guard(initial)
-    const testID=test.slice(0,-3).replaceAll('/','.')
-    save(inside(code,test),out.get(test))
-    const frozen={...baseline.manifest,[test]:hash(out.get(test))}
-    const red=await tests('red',[testID],manifestDigest(frozen),true)
-    for (const [f,text] of out) if(f!==test) {
-      const p=inside(code,f)
-      fs.mkdirSync(dirname(p),{recursive:true})
-      fs.writeFileSync(p,text)
-      frozen[f]=hash(text)
-    }
-    const greenDigest=manifestDigest(frozen)
-    const green=await tests('green',[testID],greenDigest)
-    const requireFormal=(ok,reason)=>{
-      if(!ok){formalFailed=true;throw Error(reason)}
-    }
-    requireFormal(same(red,green),'RED and GREEN test sets differ')
-    requireFormal(same(regression,await tests('regression',a.regression,greenDigest)),'Regression set changed')
-    if(a.project==='demo'){
-      phase='probe'
-      verifyInputs(greenDigest)
-      const result=await ops.verify(dir,['/checks/probe.py'],signal)
-      const probeLog=result.err+'\n'+result.out
-      record('probe.log',probeLog)
-      verifyInputs(greenDigest)
-      requireFormal(result.code===0 && result.out.trim()==='4 independent examples passed','Independent probe failed')
-      summary.probe={source:'executed',exit:0,sha256:hash(probeLog),observed:result.out.trim()}
-      log('probe',summary.probe)
+    let greenDigest
+    const evidence={version,baseline:{base:baseline.base,snapshot:initial},parent:resume?.parent??null,digest,
+      protectedTests:protectedDigest,rules,environment:{imageTest:env.imageTest,compose:locked,checks:trusted},summary}
+    try{
+      const testID=test.slice(0,-3).replaceAll('/','.')
+      save(inside(code,test),out.get(test))
+      const frozen={...baseline.manifest,[test]:hash(out.get(test))}
+      const red=await tests('red',[testID],manifestDigest(frozen),true)
+      for(const [f,text] of out)if(f!==test){
+        const p=inside(code,f)
+        fs.mkdirSync(dirname(p),{recursive:true})
+        fs.writeFileSync(p,text)
+        frozen[f]=hash(text)
+      }
+      greenDigest=manifestDigest(frozen)
+      const green=await tests('green',[testID],greenDigest)
+      const requireFormal=(ok,reason)=>{
+        if(!ok){formalFailed=true;failure={kind:'evidence'};throw Error(reason)}
+      }
+      requireFormal(same(red,green),'RED and GREEN test sets differ')
+      requireFormal(same(regression,await tests('regression',a.regression,greenDigest)),'Regression set changed')
+      if(a.project==='demo'){
+        phase='probe'
+        verifyInputs(greenDigest)
+        const result=await verify(['/checks/probe.py'])
+        const probeLog=result.err+'\n'+result.out
+        record('probe.log',probeLog)
+        verifyInputs(greenDigest)
+        if(result.code!==0||result.truncated||result.out.trim()!=='4 independent examples passed')
+          failed(phase,result,Error('Independent probe failed'))
+        summary.probe={source:'executed',exit:0,sha256:hash(probeLog),observed:result.out.trim()}
+        log('probe',summary.probe)
+      }
+    }catch(error){
+      if(!failure||signal?.aborted)throw error
+      const report={...evidence,...failure,phase,sha256:proofs.get(phase+'.log')}
+      record('failure.json',report)
+      log('formal-failed',{phase,digest,kind:failure.kind,test:failure.feedback?.test,sha256:report.sha256})
+      if(!policy.rework||failure.kind!=='implementation')throw error
+      await guard(greenDigest)
+      const limit=reworkLimit(policy.rework,progress())
+      check(!limit,limit)
+      check(paths.length<=9,'Continuation limit 9')
+      const prompt=reworkInput(report)
+      admit(ledger,'pi',estimate(prompt,policy.pi.estimateOutput))
+      const saved=finish('FORMAL_FAILED','Confirmed implementation defect. Continuing with approved rework.',true)
+      if(!saved.ticketHash||saved.status!=='FORMAL_FAILED')return saved
+      const basis=basisDigest(dir),attempt=paths.length
+      const binding={run,attempt,version,session,parent:digest,basis,contextHash:hash(material),piInput:hash(prompt),rework:true}
+      return deliver(a,gate,signal,origin,ops,{run,attempt,dir:inside(paths[0],'resume-'+attempt),history:paths,
+        ticket,ticketHash:saved.ticketHash,specHash:approvedSpec,policy,source:dir,basis,base:baseline.base,initial,trusted,locked,
+        baseline:summary.baseline,baselineLog:read(inside(dir,'baseline.log')),approval:{...binding,seal:hash(JSON.stringify(binding))},
+        original:{version,contract},native:true,unsent:true,repair:out,piInput:prompt,parent:digest,pi:usage.pi,
+        selfTestRounds,formalReworks})
     }
     await guard(greenDigest)
-    record('verification.json',{version,baseline:{base:baseline.base,snapshot:initial},parent:resume?.parent??null,
-      digest,greenDigest,rules,environment:{imageTest:env.imageTest,compose:locked,checks:trusted},summary})
+    record('verification.json',{...evidence,greenDigest})
     phase='ptc'
     const packet=clean(reviewRequest(contract,material,patch,digest,summary))
     check(packet.length<90000,'PTC packet too large')
@@ -450,6 +521,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       check(usage.ptc>0,'Stored review receipt missing its usage. Reconcile first.')
       review=judge(resume.reviewText,digest)
     }else{
+      if(policy.rework&&formalReworks)check(Date.now()<policy.rework.until,'Formal rework deadline reached')
       const answer=await dispatch(ledger,'ptc',estimate(packet,policy.ptc.estimateOutput),active=>ops.review(packet,active),{digest,input:hash(packet)})
       check(answer.valid && answer.meta.session!==origin.session,'Review failed or session not independent')
       review=judge(answer.text,digest)
@@ -469,6 +541,6 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     }
     const msg=String(e.message??'Unknown error').slice(0,250)
     const safe=/^[a-zA-Z0-9 ,.:;_()/-]+$/.test(msg)?msg:'Stopped; verify local evidence'
-    return formalFailed&&(native||resume?.native)?finish('FORMAL_FAILED','Formal verification failed: '+safe):finish('BLOCKED',safe)
+    return formalFailed&&(native||resume?.native)?finish('FORMAL_FAILED','Formal verification failed: '+(failure?.kind??'evidence')+'. '+safe):finish('BLOCKED',safe)
   }
 }
