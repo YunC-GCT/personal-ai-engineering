@@ -1,37 +1,68 @@
-// Runs as non-root, in the Pi image with --network none, a tmpfs /state and NO account mounts.
+// Loopback-only provider for the real CLI, used by the DSH acceptance runner.
+import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
-import {spawn} from 'node:child_process'
-import {writeFileSync} from 'node:fs'
-const model='fixture-chat'
-const task=JSON.parse(await new Promise(resolve=>{
-  let b=''
-  process.stdin.setEncoding('utf8').on('data',x=>b+=x).once('end',()=>resolve(b))
-}))
-let requests=0
-const server=createServer((req,res)=>{
-  let data=''
-  req.setEncoding('utf8').on('data',x=>data+=x).once('end',()=>{
-    const input=JSON.parse(data)
-    if(++requests!==1 || input.tools?.length || !JSON.stringify(input.messages).includes('test_zero_')){
-      res.writeHead(400);res.end();return
-    }
-    res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'})
-    const echo=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({id:'offline',
-      object:'chat.completion.chunk',created:123,model,
-      choices:[{index:0,delta,finish_reason}],
-      ...(finish_reason?{usage:{prompt_tokens:100,completion_tokens:23,total_tokens:123}}:{})})+'\n\n')
-    echo({role:'assistant',content:task.answer})
-    echo({},'stop')
-    res.end('data: [DONE]\n\n')
+import {once} from 'node:events'
+import {join} from 'node:path'
+import {randomInt} from 'node:crypto'
+import {hash,save} from './projects.mjs'
+
+export async function offlinePi(agentDir, request, scenario='pass') {
+  const provider='fixture', model='fixture-chat'
+  const test='tests/test_'+request.slug.replaceAll('-','_')+'.py'
+  const wrong=randomInt(20,90), marker='paes-development-only'
+  const original='return value if not factor else value * factor'
+  const edit=(oldText,newText)=>['edit',{path:'scale.py',edits:[{oldText,newText}]}]
+  const source='import unittest\nfrom scale import scale\nfrom pathlib import Path\n\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'
+  const markerProbe=`        seen = Path('/tmp/${marker}').exists()\n        print('development marker:', seen)\n`+
+    (scenario==='formal'?'        self.assertTrue(seen)\n':"        self.assertEqual(seen, Path.cwd() == Path('/work'))\n")
+  let requests=0, feedback, failure
+  const server=createServer(async(req,res)=>{
+    try{
+      assert.equal(req.url,'/v1/chat/completions')
+      const chunks=[]
+      for await(const chunk of req)chunks.push(chunk)
+      const input=JSON.parse(Buffer.concat(chunks))
+      const n=++requests
+      assert.deepEqual(input.tools.map(t=>t.function.name).sort(),['bash','edit','grep','read','self_test','write'])
+      const toolOutput=name=>{
+        const call=input.messages.findLast(m=>m.role==='assistant').tool_calls.find(t=>t.function.name===name)
+        return input.messages.find(m=>m.role==='tool'&&m.tool_call_id===call.id).content
+      }
+      let calls=[]
+      if(n===1)calls=[['grep',{pattern:'def scale'}],['read',{path:'scale.py'}]]
+      else if(n===2){
+        assert.match(toolOutput('grep'),/scale.py:1:def scale/)
+        assert(toolOutput('read').includes(original))
+        calls=[edit(original,`return ${wrong} if factor == 0 else value * factor`),
+          ['write',{path:test,content:source+markerProbe}],
+          ['bash',{command:`touch /tmp/${marker}`}],['self_test',{}]]
+        if(scenario==='time')calls.push(['bash',{command:'sleep 6'}])
+      }else if(n===3){
+        const output=toolOutput('self_test')
+        const received=output.match(/AssertionError: (\d+) != 0/)
+        assert.equal(Number(received?.[1]),wrong,'Correction must use the actual Docker test result')
+        feedback=hash(output)
+        calls=[edit(`return ${received[1]} if factor == 0 else value * factor`,'return value * factor'),['self_test',{}]]
+      }else{
+        assert.equal(n,4,'Unexpected extra provider request')
+        assert.match(toolOutput('self_test'),/Ran 3 tests[\s\S]*OK/)
+      }
+      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'})
+      const echo=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({id:'offline-'+n,
+        object:'chat.completion.chunk',created:123,model,choices:[{index:0,delta,finish_reason}],
+        ...(finish_reason?{usage:{prompt_tokens:scenario==='budget'&&n===2?3900:100,
+          completion_tokens:23,total_tokens:scenario==='budget'&&n===2?3923:123}}:{})})+'\n\n')
+      echo({role:'assistant',...(calls.length?{tool_calls:calls.map(([name,args],index)=>({index,id:`call_${n}_${index}`,
+        type:'function',function:{name,arguments:JSON.stringify(args)}}))}:{content:'Self-test passed; ready for independent acceptance.'})})
+      echo({},calls.length?'tool_calls':'stop')
+      res.end('data: [DONE]\n\n')
+    }catch(error){failure=error;res.writeHead(400).end()}
   })
-})
-server.listen(0,'127.0.0.1',()=>{
-  writeFileSync('/state/settings.json',JSON.stringify({retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}}}))
-  writeFileSync('/state/models.json',JSON.stringify({providers:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  save(join(agentDir,'models.json'),{providers:{[provider]:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',
     api:'openai-completions',apiKey:'fixture-only',models:[{type:'chat',id:model,name:model,input:['text'],reasoning:false,
-      cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:128000,maxTokens:8192}]}}}))
-  const pi=spawn('pi',[...process.argv.slice(2),'--provider','fixture','--model',model,'--thinking','low'],
-    {stdio:['pipe','inherit','inherit']})
-  pi.stdin.end(task.prompt)
-  pi.on('exit',code=>{server.close();process.exitCode=code===0&&requests===1?0:1})
-})
+      cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:128000,maxTokens:8192}]}}})
+  return {provider,model,agentDir,get requests(){if(failure)throw failure;return requests},get feedback(){return feedback},
+    async close(){await new Promise(resolve=>server.close(resolve))}}
+}

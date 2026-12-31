@@ -46,6 +46,13 @@ function proofIssue(dir){
       required.push('verification.json','baseline.log','red.log','green.log','regression.log','review.json',
         'environment.json','candidate.patch','ptc-usage.json','review-input.txt')
       if(c.project==='demo')required.push('probe.log')
+      if(c.native){
+        file='development.json'
+        required.push(file)
+        const development=get(dir,file)
+        if(development.digest!==r.digest||development.parent?.snapshot!==c.initial||
+          development.parent?.base!==c.base||!development.selfTests?.at(-1)?.passed)return file
+      }
       file='verification.json'
       const v=get(dir,file)
       if(v.version!==c.version||v.digest!==r.digest||v.parent!==(r.parent??null)||
@@ -94,7 +101,10 @@ export function inspect(ref,origin) {
   const ticket=all.find(e=>e.step==='ticket')?.ticket
   const phase=result?.phase??last?.phase??last?.step??'unknown'
   const status=(!result||!proof||unknown)?'UNCONFIRMED':result.status
-  const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,detail:invalid?'Missing or changed evidence: '+invalid:result?.detail,usage,
+  const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,
+    detail:invalid&&result?'Missing or changed evidence: '+invalid:result?.detail,usage,
+    native:c.native,selfTestRounds:result?.selfTestRounds??all.filter(e=>e.step==='self-test').length,
+    formalReworks:result?.formalReworks??0,lastSelfTest:all.findLast(e=>e.step==='self-test'),
     proof,dir:current,ticket,digest:result?.digest,merged:false,ptcSent:all.some(e=>e.step==='ptc-dispatched')}
   if(status==='WAIT_FINAL_APPROVAL'){
     const issue=settlementIssue(usage,policy)
@@ -106,6 +116,8 @@ export function statusText(ref,origin,active=false){
   const {state:s}=inspect(ref,origin),u=s.usage
   const rows=[s.project+' / '+s.slug+' · '+s.run+' · 续验 '+s.attempt,
     (active&&s.status==='UNCONFIRMED'?'运行中':s.status)+' / '+s.phase+(s.detail?' · '+s.detail:''),
+    ...(s.native||s.formalReworks?['开发自测 '+s.selfTestRounds+' 轮 · 正式返工 '+s.formalReworks+' 次'+
+      (s.lastSelfTest?' · 最近自测'+(s.lastSelfTest.passed?'通过':'失败')+(s.lastSelfTest.checkpoint?' · 已留检查点':''):'')]:[]),
     ...usageRows(u),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
     s.digest?'SHA-256 '+s.digest:'无已确认补丁',
@@ -133,10 +145,12 @@ function planEdits(dir,a,test,patch,changes){
 export async function prepare(ref,origin,signal){
   const {state:s,c,result,path,all}=inspect(ref,origin)
   check(s.usage.remaining===null||s.usage.remaining>0,'Task budget exhausted. New authorization required.')
-  check(s.status==='BLOCKED'&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
+  check(['BLOCKED','FORMAL_FAILED'].includes(s.status)&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
     ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(s.phase),'No confirmed pre-review checkpoint')
   check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
-  check(s.attempt<9&&all.filter(e=>e.step==='pi-dispatched').length===1&&s.usage.pi>0,'Invalid proposal count')
+  const proposals=all.filter(e=>e.step==='pi-dispatched').length
+  check(s.attempt<9&&s.usage.pi>0&&(c.native?
+    proposals>0&&all.filter(e=>e.step==='development-frozen').length===1:proposals===1),'Invalid proposal count')
   check(c.run===s.run&&c.origin.session===origin.session&&result.run===s.run&&
     result.dir===s.dir&&result.ticket===s.ticket&&result.digest===hash(safeFile(inside(s.dir,'candidate.patch'))),'Run binding changed')
   const root=path[0], attempt=s.attempt+1
@@ -177,7 +191,7 @@ export async function prepare(ref,origin,signal){
   const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
   const estimatedReserve=Math.ceil((patch.length+context.length+c.goal.length)/3)+2400
   check(s.usage.total+estimatedReserve<=accountCap,'Not enough remaining budget for review')
-  const policy=budgetPolicy(a,origin,c.policy)
+  const policy=budgetPolicy(a,origin,c.policy,{development:c.native})
   admit({policy,usage:()=>s.usage},'ptc',{input:Math.ceil((patch.length+context.length+c.contract.length)/3),output:policy.ptc.estimateOutput})
   const binding={policy,spent:s.usage.total,session:origin.session,run:s.run,attempt,parent:s.digest,ticketHash,base:c.base,
     proofs:path.map(d=>hash(read(inside(d,'hashes.json')))),files:a.files,context:a.context,contextHash:hash(context),
@@ -185,6 +199,7 @@ export async function prepare(ref,origin,signal){
   const seal=hash(JSON.stringify(binding))
   const details={...binding,seal}
   return {a,patch,details,resume:{policy,history:path,run:s.run,attempt,parent:s.digest,dir:inside(root,'resume-'+attempt),
+    native:c.native,selfTestRounds:s.selfTestRounds,formalReworks:s.formalReworks,
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent,baselineLog,edits,pi:s.usage.pi,note:r.note,approval:details}}
 }

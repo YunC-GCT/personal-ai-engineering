@@ -3,7 +3,8 @@
 import {randomUUID} from 'node:crypto'
 import {join,resolve} from 'node:path'
 import {engine,jsonOnly} from './adapters.mjs'
-import {check,read,inside,hash,clean,validate,applyEdits,runtime,sourceAllowed} from './projects.mjs'
+import {check,read,inside,hash,clean,validate,applyEdits,runtime,sourceAllowed,manifestDigest} from './projects.mjs'
+import {rulesFor,scanTests} from './acceptance.mjs'
 
 const image='sha256:a630a63cdb314e2d138a2fca3e375e319e8568346ffafac5b980f888630ac4f1'
 const worker='65534:65534',owner='65533:65533'
@@ -33,7 +34,7 @@ for path,text,allowed in json.load(sys.stdin):
     with p.open('x',encoding='utf8') as f:
         f.write(text)
     p.chmod(0o666 if allowed else 0o444)`
-const freeze=`import json,sys,stat,pathlib
+const snapshotFiles=`import json,sys,stat,pathlib
 files={}
 folders=[]
 for p in pathlib.Path('.').rglob('*'):
@@ -42,7 +43,6 @@ for p in pathlib.Path('.').rglob('*'):
         folders.append(str(p))
         continue
     if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_size>512000: sys.exit(2)
-    p.chmod(0o444)
     files[str(p)]=p.read_bytes().decode('utf8')
 print(json.dumps([folders,files],ensure_ascii=False))`
 
@@ -114,7 +114,7 @@ async function inspectBoundary(id,signal,docker){
   return environment
 }
 
-export async function develop({request,code,manifest,signal,docker=engine,lifetimeMs=110000},driver){
+export async function develop({request,code,manifest,signal,docker=engine,lifetimeMs=110000,native=false,progress},driver){
   signal?.throwIfAborted()
   const scope=inputs(request,code,manifest)
   const stop=new AbortController()
@@ -151,32 +151,85 @@ export async function develop({request,code,manifest,signal,docker=engine,lifeti
     const setup=await run([...python,seed],JSON.stringify(entries),owner)
     check(setup.code===0,'Development setup failed')
     const tools=await piTools(run,scope,signal)
-    const aborted=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
     signal.throwIfAborted()
-    const called=[]
+    const called=[],selfTests=[]
+    const capture=async()=>{
+      const snapshot=await run([...python,snapshotFiles],'',owner)
+      check(snapshot.code===0,'Unsafe development snapshot')
+      const [folders,exported]=jsonOnly(snapshot.out)
+      for(const dir of folders)check([...scope.files.keys()].some(p=>p.startsWith(dir+'/')),'Unexpected development directory')
+      check(Object.keys(exported).length===scope.files.size,'Unexpected development files')
+      const edits=[], hashes={}
+      for(const [path,before] of scope.files){
+        check(Object.hasOwn(exported,path),'Missing development file')
+        const after=clean(exported[path])
+        hashes[path]=hash(after)
+        if(before===after)continue
+        check(scope.writable.includes(path),'Protected module changed')
+        edits.push({path,before,after})
+      }
+      return {edits,snapshot:manifestDigest(hashes)}
+    }
+    const candidate=({edits})=>{
+      const {patch,out}=applyEdits(code,request.files,scope.test,edits)
+      for(const {path,after} of edits)check(out.get(path)===after,'Export would change candidate contents')
+      return patch
+    }
     const call=async(name,args)=>{
+      signal.throwIfAborted()
+      if(native&&name==='self_test'){
+        const before=await capture()
+        const test=scope.test.slice(0,-3).replaceAll('/','.')
+        const result=await run(['/usr/local/bin/python','-B','-m','unittest','-v',test,...request.regression],'',worker,12000,10000)
+        const output=clean(result.err+'\n'+result.out)
+        const after=await capture()
+        signal.throwIfAborted()
+        check(before.snapshot===after.snapshot,'Development files changed during self-test')
+        let tests
+        try{tests=scanTests(result)}catch{}
+        const target=rulesFor(request).redTest+' ('+test+'.'
+        const observation={round:selfTests.length+1,exit:result.code,passed:tests?.some(id=>id.startsWith(target))??false,
+          tests,snapshot:after.snapshot,feedback:hash(output)}
+        selfTests.push(observation)
+        called.push(name)
+        // An intermediate edit may not yet be representable as an exact patch.
+        let patch
+        if(after.edits.some(e=>e.path===scope.test)&&after.edits.some(e=>e.path!==scope.test)){
+          try{patch=candidate(after)}
+          catch(error){observation.checkpointError=error.message}
+        }
+        progress('self-test',observation,{output,patch})
+        const content=[{type:'text',text:output}]
+        if(observation.checkpointError)content.push({type:'text',text:'Cannot export an exact checkpoint. Check patch scope, size and line endings before finishing.'})
+        return {content}
+      }
       const result=await tools(name,args)
+      signal.throwIfAborted()
       called.push(name)
+      progress?.('development-tool',{tool:name,path:name!=='bash'&&scope.files.has(args.path)?args.path:undefined,
+        output:hash(JSON.stringify(result))})
       return result
     }
-    const receipt=await Promise.race([driver(call,scope.test),aborted])
-    signal.throwIfAborted()
-    const frozen=await run([...python,freeze],'',owner)
-    check(frozen.code===0,'Unsafe development snapshot')
-    const [folders,exported]=jsonOnly(frozen.out)
-    for(const dir of folders)check([...scope.files.keys()].some(p=>p.startsWith(dir+'/')),'Unexpected development directory')
-    check(Object.keys(exported).length===scope.files.size,'Unexpected development files')
-    const edits=[]
-    for(const [path,before] of scope.files){
-      check(Object.hasOwn(exported,path),'Missing development file')
-      const after=exported[path]
-      if(before===after)continue
-      check(scope.writable.includes(path),'Protected module changed')
-      edits.push({path,before,after})
+    let receipt
+    if(native){
+      // The CLI observes cancellation and must remove its private state before we return.
+      receipt=await driver(call,scope.test,signal)
+      if(signal.aborted)receipt={valid:false,reason:lifetime.aborted?'Development workspace time limit exceeded':signal.reason.message}
+    }else{
+      const aborted=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+      receipt=await Promise.race([driver(call,scope.test,signal),aborted])
     }
-    const {patch,out}=applyEdits(code,request.files,scope.test,edits)
-    for(const [path,text] of out)check(text===exported[path],'Export would change candidate contents')
-    return {edits,digest:hash(patch),receipt,environment,tools:called}
+    const report={receipt,environment,tools:called,selfTests}
+    if(native&&!receipt.valid)return report
+    signal.throwIfAborted()
+    const frozen=await capture()
+    if(native){
+      const last=selfTests.at(-1)
+      check(last?.passed&&last.snapshot===frozen.snapshot,'No passing self-test for the final development snapshot')
+      check(!last.checkpointError,last.checkpointError)
+    }
+    const patch=candidate(frozen)
+    return {...report,edits:frozen.edits,digest:hash(patch)}
   }catch(err){
     if(lifetime.aborted)throw Error('Development workspace time limit exceeded',{cause:err})
     throw err

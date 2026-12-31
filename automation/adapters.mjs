@@ -16,7 +16,7 @@ export const testPolicy='6818de1ef10a7cc2c6d4b339f80ccd99907db6c7676dba15334fe75
 export const piFlags=Object.freeze(['--offline','--no-session','--no-approve','--no-tools','--no-context-files','--no-mcp',
   '--no-extensions','--no-skills','--no-prompt-templates','--no-themes','--mode','json','--print'])
 
-function hostEnv() {
+export function hostEnv() {
   const e={}
   for (const k of ['SystemRoot','windir','ComSpec','PATHEXT','OS','COMPUTERNAME','ProgramFiles',
     'ProgramFiles(x86)','ProgramW6432','ProgramData','ALLUSERSPROFILE','PUBLIC','NUMBER_OF_PROCESSORS',
@@ -144,18 +144,16 @@ export function jsonOnly(text) {
   const body=text.trim().replace(/^\x60{3}(?:json)?\s*/i,'').replace(/\s*\x60{3}$/,'')
   try{return JSON.parse(body)}catch{throw Error('Invalid JSON response; no automatic retry')}
 }
+export function piTokens(u){
+  if(count(u?.totalTokens))return u.totalTokens
+  const fields=[u?.input,u?.output,u?.cacheRead??0,u?.cacheWrite??0]
+  return fields.every(count)?fields.reduce((s,v)=>s+v,0):null
+}
 export function parsePi({out,code},provider='openai-codex',model='gpt-6.2-sol') {
   const events=out.trim().split(/\r?\n/).filter(Boolean).map(jsonOnly)
   const turns=events.filter(e=>e.type==='message_end'&&e.message?.role==='assistant')
   const message=turns.at(-1)?.message
-  const billed=[]
-  for(const {message:m} of turns){
-    const u=m.usage
-    const fields=[u?.input,u?.output,u?.cacheRead??0,u?.cacheWrite??0]
-    const n=count(u?.totalTokens)?u.totalTokens:fields.every(count)?fields.reduce((s,v)=>s+v,0):null
-    // Equal counts without an ID may represent different calls.
-    billed.push({id:m.responseId||m.id,tokens:n})
-  }
+  const billed=turns.map(({message:m})=>({id:m.responseId||m.id,tokens:piTokens(m.usage)}))
   const meta={provider:message?.provider,model:message?.model,...turnUsage('pi',billed),stop:message?.stopReason,code}
   const valid=code===0 && turns.length===1 && meta.provider===provider && meta.model===model &&
     meta.stop==='stop' && events.some(e=>e.type==='agent_end') && !events.some(e=>['tool_execution_start','auto_retry_start'].includes(e.type))

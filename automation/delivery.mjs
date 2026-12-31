@@ -7,8 +7,11 @@ import {rulesFor,scanTests,targetFailures,verifiedArtifacts} from './acceptance.
 export {scanTests}
 import {develop} from './development.mjs'
 import {bill,events} from './usage.mjs'
-import {admit,dispatch,budgetPolicy} from './budget.mjs'
+import {admit,dispatch,budgetPolicy,openDispatch} from './budget.mjs'
+import {runPiCli} from './pi-cli.mjs'
 import * as local from './adapters.mjs'
+
+const standardOps={...local,piSession:runPiCli}
 
 export function ticketLocation(a) {
   const root=rootFor(a.project)
@@ -36,7 +39,7 @@ function openTicket(a,run,base,test,contract) {
   return path
 }
 
-function spec(a,test,base,run,version) {
+function spec(a,test,base,run,version,native) {
   return ['契约版本 '+version,a.title,a.goal,'项目 '+a.project+' / '+a.slug,'基线 '+base,
     '只读输入与外发范围 '+a.context.join(', ')+'。本地验收只读载入项目白名单快照。',
     '允许修改 '+a.files.join(', ')+'。只新增测试 '+test+'。原测试只读。',
@@ -44,7 +47,8 @@ function spec(a,test,base,run,version) {
     '目标红灯 '+rulesFor(a).redTest+'，断言 '+rulesFor(a).redAssertion+'。',
     '必验产物（相对容器 /tmp） '+(a.requiredArtifacts?.join(', ')||'无')+'。',
     'Linux Docker 离线验收。红绿测试与既有回归 '+a.regression.join(', ')+'。不允许跳过必测项。',
-    'Pi 使用 openai-codex/gpt-6.2-sol，PTC 使用 deepseek-account/deepseek-flash，各一次。软目标 '+a.budget+' Token，按量费用未定。无自动重试。',
+    'Pi 使用 openai-codex/gpt-6.2-sol，'+(native?'一次开发会话内按限额逐轮派发':'只派发一次')+
+      '；PTC 使用 deepseek-account/deepseek-flash，最多一次。软目标 '+a.budget+' Token，按量费用未定。无自动重试。',
     '非目标与保护项：禁止改写原仓源码、既有测试、审批与证据，禁止合并、推送、硬件或依赖安装。',
     '交付目标 '+a.project+' / '+a.slug+' 仅生成本地候选并等待最终批准。运行编号 '+run].join('\n')
 }
@@ -76,7 +80,7 @@ export function judge(text,digest) {
   return v
 }
 
-export async function deliver(request,gate,signal,origin,ops=local,resume=null) {
+export async function deliver(request,gate,signal,origin,ops=standardOps,resume=null) {
   const initialRequest=structuredClone(request)
   const session=origin.session
   const {extendWrite=[],...a}=structuredClone(request)
@@ -97,6 +101,8 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
   fs.mkdirSync(dir)
   fs.mkdirSync(code);fs.mkdirSync(checks)
   let phase='prepare',ticket,digest,review,baseline,approvedTicket,approvedSpec
+  let selfTestRounds=resume?.selfTestRounds??0, formalReworks=resume?.formalReworks??0
+  let native=false,formalFailed=false
   const proofs=new Map()
   const record=(name,data)=>{
     const path=inside(dir,name)
@@ -138,11 +144,13 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     }
     const result={run,status,phase,detail,dir,ticket,digest,usage,review:review?.verdict,origin,merged:false,
       evidenceMode:origin.simulation?'offline-fixture':a.project==='demo'?'demo':'project',
-      attempt:resume?.attempt??0,parent:resume?.parent}
+      attempt:resume?.attempt??0,parent:resume?.parent,selfTestRounds,formalReworks}
     if(ticket && sameTicket()) {
       const updated=read(ticket).replace('Status: claimed','Status: ready-for-human')
       const note='\n'+new Date().toISOString()+' · '+status+' · '+phase+(resume?' · 续验 '+resume.attempt:'')+
-        '\n\n'+(digest?'补丁 SHA-256 '+digest+'\n\n':'')+'证据目录 '+dir+'。未合并。\n'
+        '\n\n'+(digest?'补丁 SHA-256 '+digest+'\n\n':'')+
+        (native||resume?.native||formalReworks?`开发自测 ${selfTestRounds} 轮 · 正式返工 ${formalReworks} 次。详见运行证据。\n\n`:'')+
+        '证据目录 '+dir+'。未合并。\n'
       fs.writeFileSync(ticket,updated+note)
       result.ticketHash=hash(fs.readFileSync(ticket))
     }
@@ -192,17 +200,27 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     check(material.length<=60000,'Shorten prompt excerpts')
     for(const f of a.files)check(!baseline.manifest[f]||a.context.some(x=>x.split(':')[0]===f),'Include source for '+f)
     if(resume)check(hash(material)===resume.approval.contextHash,'Approved context changed')
-    const development=!resume&&typeof ops.development==='function'
-    check(!development||origin.simulation===true,'Fixed development driver requires an offline ticket')
-    const policy=resume?.policy??budgetPolicy(a,origin)
-    const version=hash(JSON.stringify({development,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
-    const toolScope=development?'\n离线 Pi SDK 工具使用 Shell 自测。断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。':''
-    const contract=spec(a,test,baseline.base,run,version)+toolScope+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
-    record('contract.json',{...a,development,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
-    const piInput=resume?'':development?clean(contract+'\n'+material):clean(piRequest(contract,material,test))
+    const fixedDriver=!resume&&typeof ops.development==='function'
+    check(!fixedDriver||origin.simulation===true,'Fixed development driver requires an offline ticket')
+    const fullDemo=a.project==='demo'&&a.context.every(f=>!f.includes(':'))&&
+      a.regression.every(id=>a.context.includes(id.split('.').slice(0,2).join('/')+'.py'))
+    native=!resume&&fullDemo&&typeof ops.piSession==='function'&&(!origin.simulation||ops!==standardOps)
+    const development=native||fixedDriver
+    const policy=resume?.policy??budgetPolicy(a,origin,undefined,{development:native})
+    const version=hash(JSON.stringify({development,native,policy,run,session:origin.session,a,test,initial,trusted,locked,base:baseline.base}))
+    const scope='断网开发副本仅读所列完整 Python 模块，仅写获批模块和新测试，禁止挂载宿主。'
+    const toolScope=native?'\nPi CLI 自主搜索、修改和自测，可在原会话跟踪本轮进度。工具输出会进入同一获批 Pi 会话。'+scope:
+      fixedDriver?'\n离线 Pi SDK 工具使用 Shell 自测。'+scope:''
+    const contract=spec(a,test,baseline.base,run,version,native)+toolScope+(resume?'\n本票续验 '+resume.attempt+'，复用已有 Pi 候选，禁止重派。'+resume.note:'')
+    record('contract.json',{...a,development,native,policy,version,origin,run,test,initial,trusted,locked,base:baseline.base,contract})
+    const piInput=resume?'':development?clean(contract+(native?'\nRun self_test on '+test+' and act on the actual result. After it passes, finish without changing files.':'')+'\n'+material):clean(piRequest(contract,material,test))
     const paths=[...(resume?.history??[]),dir]
     const ledger={policy,signal,usage:()=>bill(paths,paths.map(events),origin,a.budget,policy.reserve),
-      log,record:(name,meta)=>{record(name,meta);usage[name.split('-')[0]]=meta.tokens}}
+      log,record:(name,meta)=>{
+        record(name,meta)
+        const role=name.split('-')[0]
+        usage[role]=native&&role==='pi'?ledger.usage().pi:meta.tokens
+      }}
     const estimate=(input,output)=>({input:Math.ceil(input.length/3),output})
     const piEstimate=estimate(piInput,policy.pi.estimateOutput)
     if(!resume){
@@ -213,9 +231,9 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       check(minimum.output<=policy.ptc.maxOutput,'Required review output limit. Verify the plan.')
       check(minimum.input+minimum.output<=policy.reserve,'Insufficient review reserve. Revise the plan.')
       phase='contract'
-      const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)))+toolScope+
+      const baseScope=extendWrite.length?spec(initialRequest,test,baseline.base,run,hash(JSON.stringify(initialRequest)),native)+toolScope+
         '\n另有待批写入 '+extendWrite[0]+'，仅本次确认不授予扩围权限。':contract
-      await ask('批准本票、立票写入及一次 Pi 实施？\n'+baseScope+
+      await ask('批准本票、立票写入及'+(native?'一段有界的 Pi 开发会话':'一次 Pi 实施')+'？\n'+baseScope+
         '\n本地预算限制（时间毫秒，金额为 CNY 百万分之一，周期池按 Token，输入输出为软估计，可能超出） '+JSON.stringify(policy)+
         '\n写入 '+ticketLocation(a)+'。已知主会话累计 '+usage.root+' Token，尚不含后续回复。'+
         '\n审批前请核对外发原文 '+join(dir,'pi-input.txt')+'\n输入 SHA-256 '+hash(piInput)+'\n另需确认补丁才可执行测试和外发评审。')
@@ -244,8 +262,18 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       const logText=result.err+'\n'+result.out
       record(label+'.log',logText)
       verifyInputs(expected)
-      const files=needArtifacts?verifiedArtifacts(result,rules.artifacts):null
-      const seen=scanTests(result,red)
+      let files,seen,failures
+      try{
+        files=needArtifacts?verifiedArtifacts(result,rules.artifacts):null
+        seen=scanTests(result,red)
+        if(red)failures=targetFailures(result,ids[0],rules)
+      }catch(error){
+        if(label!=='baseline'){
+          formalFailed=true
+          log('formal-failed',{phase:label,exit:result.code,sha256:hash(logText)})
+        }
+        throw error
+      }
       summary[label]={source:'executed',exit:result.code,tests:seen,sha256:hash(logText)}
       if(files)summary[label].verifiedArtifacts=files
       if(label==='green'){
@@ -253,7 +281,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
           m=>({path:m[1],sha256:m[2]}))
         if(artifacts.length)summary[label].reportedArtifacts=artifacts.slice(0,12)
       }
-      if(red)summary[label].assertionFailures=targetFailures(result,ids[0],rules)
+      if(red)summary[label].assertionFailures=failures
       log(label,summary[label])
       return seen
     }
@@ -270,25 +298,75 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       phase='pi'
       await local.checkDrift(a,baseline,test,signal)
       verifyInputs(initial)
-      const proposal=await dispatch(ledger,'pi',piEstimate,async active=>{
-        if(!development)return ops.implement(piInput,active)
-        const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:active},ops.development)
+      if(native){
+        let expires=Infinity,turn=0,pending,timer
+        const timeout=new AbortController()
+        const limit='Development time limit. No further dispatch.'
+        const ms=Math.min(policy.pi.ms,110000)
+        const progress=(step,data,detail)=>{
+          if(step==='self-test'){
+            selfTestRounds=data.round
+            record('development-self-test-'+data.round+'.log',detail.output)
+            if(detail.patch){
+              record('development-checkpoint-'+data.round+'.patch',detail.patch)
+              data={...data,checkpoint:hash(detail.patch)}
+            }
+          }
+          log(step,data)
+        }
+        const developmentSignal=AbortSignal.any([signal,timeout.signal].filter(Boolean))
+        const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:developmentSignal,native,progress},
+          async(call,_test,active)=>{
+            try{
+              const result=await ops.piSession({prompt:piInput,signal:active,call,
+                authorize(input,digest){
+                  active.throwIfAborted()
+                  verifyInputs(initial)
+                  // One deadline for the entire loop, including tools between provider receipts.
+                  if(!turn){
+                    expires=performance.now()+ms
+                    timer=setTimeout(()=>timeout.abort(Error(limit)),ms)
+                  }
+                  check(performance.now()<expires,limit)
+                  check(turn<policy.pi.steps,'Agent step limit. Seek approval.')
+                  pending=openDispatch(ledger,'pi',{input,output:policy.pi.estimateOutput},
+                    {receipt:'pi-usage-'+(turn+1)+'.json',input:digest})
+                  turn++
+                },
+                settle:result=>pending.settle(result)})
+              if(performance.now()>=expires)return {valid:false,reason:limit}
+              return result
+            }finally{clearTimeout(timer)}
+          })
+        record('development.json',{...report,turns:turn,parent:{base:baseline.base,snapshot:initial},stop:receipt.reason})
+        check(receipt.valid,receipt.reason)
+        log('development-frozen',{digest:report.digest,container:report.environment.id,cleaned:true})
         developmentDigest=report.digest
-        record('development.json',report)
-        return {...receipt,text:JSON.stringify({edits})}
-      },{input:hash(piInput)})
-      check(proposal.valid,'Pi returned no verified final response. No retry.')
+        proposed=edits
+      }else{
+        const proposal=await dispatch(ledger,'pi',piEstimate,async active=>{
+          if(!fixedDriver)return ops.implement(piInput,active)
+          const {receipt,edits,...report}=await develop({request:a,code,manifest:baseline.manifest,signal:active},ops.development)
+          developmentDigest=report.digest
+          record('development.json',report)
+          return {...receipt,text:JSON.stringify({edits})}
+        },{input:hash(piInput)})
+        check(proposal.valid,'Pi returned no verified final response. No retry.')
+        const response=local.jsonOnly(clean(proposal.text))
+        for(const key of Object.keys(response))check(key==='edits','Pending approval for proposal change: '+key)
+        proposed=response.edits
+      }
       verifyInputs(initial)
-      const response=local.jsonOnly(clean(proposal.text))
-      for(const key of Object.keys(response))check(key==='edits','Pending approval for proposal change: '+key)
-      proposed=response.edits
     }
     const {out,patch,prior}=applyEdits(code,a.files,test,proposed)
     await local.checkImports(baseline.manifest,prior,out,signal)
     verifyInputs(initial)
     digest=hash(patch)
     if(development)check(developmentDigest===digest,'Development candidate changed')
-    if(resume)check(digest===resume.approval.digest,'Continuation patch changed')
+    if(resume){
+      check(digest===resume.approval.digest,'Continuation patch changed')
+      if(digest!==resume.parent)formalReworks++
+    }
     record('candidate.patch',patch)
     await local.patchCheck(code,patch,signal)
     check(usage.pi>0,'Missing Pi usage')
@@ -316,8 +394,11 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
     }
     const greenDigest=manifestDigest(frozen)
     const green=await tests('green',[testID],greenDigest)
-    check(same(red,green),'RED and GREEN test sets differ')
-    check(same(regression,await tests('regression',a.regression,greenDigest)),'Regression set changed')
+    const requireFormal=(ok,reason)=>{
+      if(!ok){formalFailed=true;throw Error(reason)}
+    }
+    requireFormal(same(red,green),'RED and GREEN test sets differ')
+    requireFormal(same(regression,await tests('regression',a.regression,greenDigest)),'Regression set changed')
     if(a.project==='demo'){
       phase='probe'
       verifyInputs(greenDigest)
@@ -325,7 +406,7 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
       const probeLog=result.err+'\n'+result.out
       record('probe.log',probeLog)
       verifyInputs(greenDigest)
-      check(result.code===0 && result.out.trim()==='4 independent examples passed','Independent probe failed')
+      requireFormal(result.code===0 && result.out.trim()==='4 independent examples passed','Independent probe failed')
       summary.probe={source:'executed',exit:0,sha256:hash(probeLog),observed:result.out.trim()}
       log('probe',summary.probe)
     }
@@ -349,6 +430,6 @@ export async function deliver(request,gate,signal,origin,ops=local,resume=null) 
   } catch(e) {
     const msg=String(e.message??'Unknown error').slice(0,250)
     const safe=/^[a-zA-Z0-9 ,.:;_()/-]+$/.test(msg)?msg:'Stopped; verify local evidence'
-    return finish('BLOCKED',safe)
+    return formalFailed&&(native||resume?.native)?finish('FORMAL_FAILED','Formal verification failed: '+safe):finish('BLOCKED',safe)
   }
 }

@@ -52,10 +52,11 @@ export function apply(ctx){
         }else{
           const query=()=>handlers.get('paes-status')({agent,rawInput:task.slug,commandId:'cmd-status',signal:new AbortController().signal})
           const status=await query()
-          check(status.kind==='success'&&status.text.includes('累计 144 / 30000')&&
-            status.text.includes('在途 0 · 必要储备 0 · 新工作可用 29856')&&
-            status.text.includes('WAIT_FINAL_APPROVAL')&&(await query()).text===status.text,'Read-only command failed')
-          process.stderr.write('FIXTURE STATUS 144\n')
+          check(status.kind==='success'&&status.text.includes('累计 513 / 30000')&&
+            status.text.includes('在途 0 · 必要储备 0 · 新工作可用 29487')&&
+            status.text.includes('开发自测 2 轮 · 正式返工 0 次')&&status.text.includes('WAIT_FINAL_APPROVAL')&&
+            (await query()).text===status.text,'Read-only command failed')
+          process.stderr.write('FIXTURE STATUS 513\n')
           text=content.includes('WAIT_FINAL_APPROVAL') && approvals===2?'fixture-ok':'fixture-failed'
         }
         yield {type:'block-start',index:0,blockType:'text'}

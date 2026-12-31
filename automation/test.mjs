@@ -150,6 +150,8 @@ test('scoped query and one human-approved resume reuse the exact ticket, baselin
   const s=inspect(r.run,who)
   assert.equal(s.state.ticket,r.ticket)
   assert.equal(s.state.attempt,1)
+  assert.match(after,/开发自测 0 轮 · 正式返工 1 次/)
+  assert.match(read(r.ticket),/开发自测 0 轮 · 正式返工 1 次/)
   const report=JSON.parse(read(join(s.state.dir,'verification.json')))
   assert.equal(report.parent,r.digest)
   assert.notEqual(report.digest,r.digest)
@@ -713,6 +715,27 @@ test('Pi development SDK delegates search, read, edit, write and self-test, expo
   assert.match(result.edits[0].after,/return value \* factor/)
   assert.equal(read(join(rootFor('demo'),'scale.py')),before)
   assert(!fs.existsSync(join(rootFor('demo'),newTest)))
+})
+
+test('a non-exportable checkpoint retains actual self-test feedback but cannot freeze',inDocker,async()=>{
+  const rounds=[]
+  await assert.rejects(developDemo(async(call,test)=>{
+    await changeScale(call,test)
+    // The new file is valid Python, but a patch would add a trailing newline.
+    const truncate=await call('bash',{command:`truncate -s -1 ${test}`})
+    assert.equal(truncate.structuredContent.exit_code,0)
+    const edit=(oldText,newText)=>call('edit',{path:'scale.py',edits:[{oldText,newText}]})
+    const good='return value * factor',wrong='return 31 if factor == 0 else value * factor'
+    await edit(good,wrong)
+    assert.match(toolText(await call('self_test',{})),/AssertionError: 31 != 0/)
+    await edit(wrong,good)
+    assert.match(toolText(await call('self_test',{})),/Ran 3 tests[\s\S]*OK/)
+    return {valid:true}
+  },{native:true,progress(step,data,detail){
+    if(step==='self-test')rounds.push({data,...detail})
+  }}),/Export would change candidate contents/)
+  assert.deepEqual(rounds.map(r=>[r.data.round,r.data.exit,r.data.passed,r.patch]),[[1,1,false,undefined],[2,0,true,undefined]])
+  assert.match(rounds[0].output,/AssertionError: 31 != 0/)
 })
 
 test('Pi development has no host fallback, credentials, network, repository, socket or writable controls',inDocker,async()=>{

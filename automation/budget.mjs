@@ -10,7 +10,7 @@ function keys(value,allowed){
 }
 
 // Only trusted local input can supply current headroom. Never accept this from a model.
-export function budgetPolicy(a,origin,approved){
+export function budgetPolicy(a,origin,approved,{development=false}={}){
   const file=inside(runtime,'workspace/limits/'+a.project+'-'+a.slug+'.json')
   const supplied=fs.existsSync(file)
   if(!supplied&&approved)return approved
@@ -25,7 +25,8 @@ export function budgetPolicy(a,origin,approved){
   keys(policy.windows,Object.keys(policy.pools))
   check(Object.values(policy.windows).every(validName),'Invalid quota window')
   for(const [role,account] of Object.entries(accounts)){
-    const stage={account,steps:1,ms:role==='pi'?420000:330000,maxInput:30000,maxOutput:8192,estimateOutput:role==='pi'?3000:1200,
+    const stage={account,steps:role==='pi'&&development?8:1,
+      ms:role==='pi'?(development?110000:420000):330000,maxInput:30000,maxOutput:8192,estimateOutput:role==='pi'?3000:1200,
       fee:role==='pi'||origin.simulation?0:null,...config[role]}
     keys(stage,['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool'])
     check(validName(stage.account)&&[stage.steps,stage.ms,stage.maxInput,stage.maxOutput,stage.estimateOutput].every(count)&&stage.estimateOutput>0&&
@@ -83,7 +84,7 @@ export function settlementIssue(u,policy){
     return 'API funds limit. Reconcile before proceeding.'
 }
 
-export async function dispatch(ledger,role,estimate,send,metadata={}) {
+export function openDispatch(ledger,role,estimate,metadata={}) {
   const {usage,log,record,policy,signal}=ledger
   const reservation=admit(ledger,role,estimate)
   const {ms,fee}=policy[role]
@@ -91,7 +92,22 @@ export async function dispatch(ledger,role,estimate,send,metadata={}) {
   const active=signal?AbortSignal.any([signal,deadline]):deadline
   active.throwIfAborted()
   const window=policy.windows?.[policy[role].pool]
+  const receipt=metadata.receipt??role+'-usage.json'
   log(role+'-dispatched',{...metadata,reservation,fee,estimate,ms,window})
+  return {active,deadline,settle(result){
+    record(receipt,result.meta)
+    const issue=settlementIssue(usage(),policy)
+    check(!issue,issue)
+    check(result.meta.tokens<=reservation,'Request exceeded estimate. Reconcile before any new dispatch.')
+    check(!deadline.aborted,'Agent time limit. No further dispatch.')
+    check(!['length','max_tokens','truncated'].includes(result.meta.stop),'Incomplete evidence: truncated response. Do not retry.')
+    active.throwIfAborted()
+    return result
+  }}
+}
+
+export async function dispatch(ledger,role,estimate,send,metadata={}) {
+  const {active,deadline,settle}=openDispatch(ledger,role,estimate,metadata)
   let result
   try{result=await send(active)}
   catch(error){
@@ -100,12 +116,5 @@ export async function dispatch(ledger,role,estimate,send,metadata={}) {
       'Verify development container cleanup','Ambiguous development container identity'].includes(error?.message))throw error
     throw Error('Result unknown. Reconcile before dispatch.',{cause:error})
   }
-  record(role+'-usage.json',result.meta)
-  const issue=settlementIssue(usage(),policy)
-  check(!issue,issue)
-  check(result.meta.tokens<=reservation,'Request exceeded estimate. Reconcile before any new dispatch.')
-  check(!deadline.aborted,'Agent time limit. No further dispatch.')
-  check(!['length','max_tokens','truncated'].includes(result.meta.stop),'Incomplete evidence: truncated response. Do not retry.')
-  active.throwIfAborted()
-  return result
+  return settle(result)
 }

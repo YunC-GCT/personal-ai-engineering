@@ -5,30 +5,45 @@ import {join} from 'node:path'
 import {once} from 'node:events'
 import assert from 'node:assert/strict'
 import {attach} from './host.mjs'
-import {here,runtime,read,save} from './projects.mjs'
+import {here,runtime,read,save,hash,rootFor} from './projects.mjs'
 import {deliver} from './delivery.mjs'
+import {inspect,statusText} from './recovery.mjs'
 import * as local from './adapters.mjs'
-import {fakePi} from './fixture.mjs'
+import {demo} from './fixture.mjs'
+import {offlinePi} from './offline-pi.mjs'
+import {runPiCli} from './pi-cli.mjs'
 
 const work=fs.mkdtempSync(join(runtime,'temp','fixture-'))
 const conf=join(runtime,'state/review/profiles/paes-ptc-once')
 const abs=here.replaceAll('\\','/')
-let result
-async function offlinePi(prompt,signal){
-  const answer=(await fakePi(prompt)).text
-  const id='sha256:b55f020ac5b304c469d95854e3a53fc8374a2abd9ebaba239dc61d470744b9e1'
-  const pi=await local.exec('C:/Program Files/Docker/Docker/resources/bin/docker.exe',
-    ['--host','npipe:////./pipe/dockerDesktopLinuxEngine','run','--rm','-i','--init','--pull','never',
-      '--network','none','--user','node','--read-only','--security-opt','no-new-privileges','--cap-drop','ALL',
-      '--pids-limit','128','--cpus','2','--memory','2g','--tmpfs','/tmp:rw,nosuid,nodev,size=128m',
-      '--tmpfs','/state:uid=1000,gid=1000','--log-driver','none','-e','HOME=/home/node','-e','PI_CODING_AGENT_DIR=/state',
-      '--mount','type=bind,source='+join(here,'offline-pi.mjs')+',target=/fixture.mjs,readonly',
-      '--entrypoint','/usr/bin/timeout',id,'40s','node','/fixture.mjs',...local.piFlags],
-    {signal,input:JSON.stringify({answer,prompt}),limit:55000})
-  if(pi.code)console.log(pi.err.slice(-520),pi.out.slice(-520))
-  const proposal=local.parsePi(pi,'fixture','fixture-chat')
-  assert.equal(proposal.text,answer)
-  return proposal
+let rootSample
+async function exercise(request,gate,signal,origin,scenario,review){
+  const agentDir=fs.mkdtempSync(join(work,'pi-provider-'))
+  const fixture=await offlinePi(agentDir,request,scenario)
+  let formal=0,cliFinished=false
+  const checkRemoved=async dir=>{
+    const dev=JSON.parse(read(join(dir,'development.json')))
+    const lookup=await local.engine(['ps','-aq','--filter','id='+dev.environment.id])
+    assert.equal(lookup.code,0)
+    assert.equal(lookup.out.trim(),'','Development container must have been removed')
+  }
+  try{
+    const result=await deliver(request,gate,signal,origin,{...local,checkLocal:s=>local.checkLocal(s,true),
+      implement:()=>assert.fail('Legacy Pi worker used'),
+      piSession:async options=>{
+        const receipt=await runPiCli({...options,offline:fixture})
+        cliFinished=true
+        return receipt
+      },review,
+      verify:async(dir,args,active)=>{
+        if(formal++>0)await checkRemoved(dir)
+        return local.verify(dir,args,active)
+      }})
+    console.log('DEMO',scenario,result.run,result.status,result.phase,result.detail,'provider calls',fixture.requests)
+    assert(cliFinished,'The Pi CLI must finish cleanup before the ticket is returned')
+    if(formal===1)await checkRemoved(result.dir)
+    return {result,requests:fixture.requests,feedback:fixture.feedback,formal}
+  }finally{await fixture.close()}
 }
 async function launch(mode,prompt){
   const home=join(work,mode),profile=join(home,'profiles/offline')
@@ -57,33 +72,129 @@ async function launch(mode,prompt){
   if(mode==='root')attach(c,async (a,gate,signal,origin)=>{
     assert.equal(a.project,'demo')
     console.log('Native DSH request',origin)
-    result=await deliver(a,gate,signal,{...origin,simulation:true},{...local,checkLocal:s=>local.checkLocal(s,true),implement:offlinePi,
-      review:async packet=>local.parseReview(await launch('ptc',packet))})
-    console.log('Fixture',result.run,result.phase,result.status,result.detail,result.usage)
-    return result
+    rootSample=await exercise(a,gate,signal,{...origin,simulation:true},'pass',
+      async packet=>local.parseReview(await launch('ptc',packet)))
+    return rootSample.result
   })
   c.stdin.end(prompt)
   const [code]=await once(c,'close')
   save(join(home,'output.txt'),out);save(join(home,'diagnostic.txt'),err)
   console.log(mode,code,err.split('\n').filter(s=>s.startsWith('FIXTURE')||s.startsWith('PAES_METER')).slice(0,10))
-  if(code||mode==='root'&&!result)console.log(out.slice(-540),err.slice(-680))
+  if(code||mode==='root'&&!rootSample)console.log(out.slice(-540),err.slice(-680))
   return {code,out,err}
 }
 console.log('Unbilled demo only',work)
 {
   const root=await launch('root','OFFLINE DEMO ONLY')
   assert.equal(root.code,0)
-  assert.equal(result?.status,'WAIT_FINAL_APPROVAL')
+  assert.equal(rootSample?.result.status,'WAIT_FINAL_APPROVAL',rootSample?.result.detail)
+  const {result,requests,feedback,formal}=rootSample
+  assert.equal(requests,4)
+  assert.equal(formal,5)
   assert.equal(result.usage.root,14)
-  assert.equal(result.usage.pi,123)
+  assert.equal(result.usage.pi,492)
   assert.equal(result.usage.ptc,7)
   assert(root.out.includes('fixture-ok'))
-  assert.match(root.err,/FIXTURE STATUS 144/)
+  assert.match(root.err,/FIXTURE STATUS 513/)
   assert.equal(root.err.split('FIXTURE root ').length-1,3)
   const files=JSON.parse(read(join(result.dir,'hashes.json')))
-  for(const [path,digest] of Object.entries(files)) {
-    const {hash}=await import('./projects.mjs')
-    assert.equal(hash(fs.readFileSync(join(result.dir,path))),digest)
+  for(const [path,digest] of Object.entries(files))assert.equal(hash(fs.readFileSync(join(result.dir,path))),digest)
+  const who={...result.origin,tokens:21}
+  const {all,c,state}=inspect(result.run,who)
+  assert.equal(state.status,'WAIT_FINAL_APPROVAL')
+  assert.deepEqual([state.selfTestRounds,state.formalReworks],[2,0])
+  const dev=JSON.parse(read(join(result.dir,'development.json')))
+  const acceptance=JSON.parse(read(join(result.dir,'verification.json')))
+  assert.deepEqual(dev.tools,['grep','read','edit','write','bash','self_test','edit','self_test'])
+  assert.deepEqual(dev.selfTests.map(t=>[t.exit,t.passed]),[[1,false],[0,true]])
+  const failure=read(join(result.dir,'development-self-test-1.log'))
+  assert.match(failure,/AssertionError: [2-8]\d != 0/)
+  assert.equal(feedback,hash(failure),'The repair request must contain this exact self-test output')
+  assert.equal(feedback,dev.selfTests[0].feedback)
+  assert.match(read(join(result.dir,'development-self-test-2.log')),/^development marker: True$/m)
+  assert.match(read(join(result.dir,'green.log')),/^development marker: False$/m)
+  assert.deepEqual(dev.parent,{base:c.base,snapshot:c.initial})
+  assert.equal(dev.digest,result.digest)
+  assert.equal(dev.digest,acceptance.digest)
+  assert.equal(files['candidate.patch'],dev.digest)
+  assert.equal(files['development-checkpoint-2.patch'],dev.digest)
+  assert.notEqual(files['development-checkpoint-1.patch'],dev.digest)
+  assert.deepEqual([...read(join(result.dir,'candidate.patch')).matchAll(/^\+\+\+ b\/(.+)$/gm)].map(m=>m[1]).sort(),
+    ['scale.py',c.test])
+  assert.equal(all.filter(e=>e.step==='ticket').length,1)
+  const frozen=all.findIndex(e=>e.step==='development-frozen'&&e.digest===result.digest)
+  assert(frozen>=0&&frozen<all.findIndex(e=>e.step==='red-start'))
+  const {baseline,red,green,regression,probe}=acceptance.summary
+  assert.deepEqual([red.exit,green.exit,regression.exit,probe.exit],[1,0,0,0])
+  assert.deepEqual(red.assertionFailures,green.tests)
+  assert.equal(green.tests.length,1)
+  assert.deepEqual(regression.tests,baseline.tests)
+  assert.equal(regression.tests.length,2)
+  assert.equal(probe.observed,'4 independent examples passed')
+  console.log('PASS DSH root, Pi feedback, frozen candidate, fresh Docker, independent DSH PTC and evidence')
+}
+
+{
+  const origin={session:'offline-development-gates',tokens:0,simulation:true}
+  const signal=new AbortController().signal
+  const original=read(join(rootFor('demo'),'scale.py'))
+  for(const [scenario,limits,reason] of [
+    ['formal',{},/Formal verification failed/],
+    ['steps',{steps:2},/step limit/],
+    ['time',{ms:5500},/time limit/],
+    ['budget',{estimateOutput:4500},/Task budget/]
+  ]){
+    const task=demo()
+    if(scenario==='budget')task.budget=14000
+    const dir=join(runtime,'workspace/limits')
+    fs.mkdirSync(dir,{recursive:true})
+    const file=join(dir,'demo-'+task.slug+'.json')
+    save(file,{session:origin.session,until:Date.now()+120000,pi:limits})
+    let sample
+    try{sample=await exercise(task,async()=>true,signal,origin,scenario,()=>assert.fail('PTC must not run'))}
+    finally{fs.unlinkSync(file)}
+    const {result:r,requests,feedback,formal}=sample
+    const {state,all}=inspect(r.run,origin)
+    const dev=JSON.parse(read(join(r.dir,'development.json')))
+    assert.equal(state.proof,true)
+    assert.equal(r.merged,false)
+    assert.match(state.detail,reason)
+    assert.equal(all.filter(e=>e.step==='pi-dispatched').length,requests)
+    assert.equal(state.ptcSent,false)
+    assert.equal(all.filter(e=>e.step==='ticket').length,1)
+    assert.equal(state.formalReworks,0)
+    assert.equal(read(join(rootFor('demo'),'scale.py')),original)
+    if(scenario==='formal'){
+      assert.equal(r.status,'FORMAL_FAILED')
+      assert.equal(r.phase,'green')
+      assert.equal(formal,3)
+      assert.equal(requests,4)
+      assert.equal(feedback,hash(read(join(r.dir,'development-self-test-1.log'))))
+      assert.deepEqual(dev.selfTests.map(t=>[t.exit,t.passed]),[[1,false],[0,true]])
+      assert.equal(state.selfTestRounds,2)
+      assert.match(read(join(r.dir,'development-self-test-2.log')),/^development marker: True$/m)
+      assert.match(read(join(r.dir,'green.log')),/^development marker: False$/m)
+      assert.match(read(join(r.dir,'green.log')),/AssertionError: False is not true/)
+      assert.equal(state.status,'FORMAL_FAILED')
+      assert(statusText(r.run,origin).includes('开发自测 2 轮 · 正式返工 0 次'))
+    }else{
+      assert.equal(state.status,'BLOCKED')
+      assert.equal(dev.stop,r.detail)
+      assert.equal(requests,2,'No provider request after failed self-test')
+      assert.equal(feedback,undefined)
+      assert.equal(dev.tools.at(-1),'self_test','No tool may complete after the development deadline')
+      assert.equal(formal,1,'Only the baseline may be verified')
+      assert.deepEqual(state.usage.requests.map(q=>q.tokens),[123,scenario==='budget'?3923:123])
+      assert.equal(state.usage.inFlight,0)
+      assert.equal(state.usage.pi,scenario==='budget'?4046:246)
+      assert.equal(state.usage.total,state.usage.pi)
+      assert.equal(state.selfTestRounds,1)
+      assert.equal(state.lastSelfTest.passed,false)
+      assert.equal(state.lastSelfTest.exit,1)
+      assert.equal(hash(read(join(r.dir,'development-self-test-1.log'))),state.lastSelfTest.feedback)
+      assert.equal(hash(read(join(r.dir,'development-checkpoint-1.patch'))),state.lastSelfTest.checkpoint)
+      assert.match(statusText(r.run,origin),/最近自测失败 · 已留检查点/)
+      assert(!fs.existsSync(join(r.dir,'candidate.patch')))
+    }
   }
-  console.log('PASS DSH root, scope, both approvals, local ticket, Pi CLI, Docker, DSH PTC and evidence')
 }
