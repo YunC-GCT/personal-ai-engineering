@@ -1,6 +1,6 @@
 # PAES V1 优化路线与验收标准
 
-2026-12-30 · 五组原则已确认 · [首批验收](p0-01-verification.md) · [第二批验收](p0-02-verification.md) · [第三批验收](p0-03-verification.md) · [第四批验收](p0-04-verification.md)
+2026-12-30 · 五组原则已确认 · [首批验收](p0-01-verification.md) · [第二批验收](p0-02-verification.md) · [第三批验收](p0-03-verification.md) · [第四批验收](p0-04-verification.md) · [第五批验收](p0-05-verification.md) · [第六批验收](p0-06-verification.md) · [第七批验收](p0-07-verification.md)
 
 **研究问题**　在个人电脑、有限预算和串行执行的条件下，能否让一张工程票在普通故障后自行推进，保留足够的质量证据，并把人需要做的决策减少到任务授权、最终交付和真正的例外？
 
