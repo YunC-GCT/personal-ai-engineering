@@ -6,22 +6,16 @@ import {deliver,ticketLocation,scanTests} from './delivery.mjs'
 import {standardOps} from './ops.mjs'
 import {budgetPolicy,admit,settlementIssue} from './budget.mjs'
 import * as local from './adapters.mjs'
+import {idPattern,hex,safeFile,verifiedFile} from './evidence.mjs'
+import {count,bill,usageRows,events,receiptOf,unsentNames} from './usage.mjs'
 
-const idPattern=/^\d{14}-[a-f0-9]{8}$/
 const json=p=>JSON.parse(read(p))
 const get=(dir,name)=>json(inside(dir,name))
 const has=(dir,name)=>fs.existsSync(inside(dir,name))
-const hex=/^[0-9a-f]{64}$/
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
-import {count,bill,usageRows,events,receiptOf,unsentNames} from './usage.mjs'
 const pendingText=list=>list.map(p=>p.role+' '+p.name+(p.missing?' '+p.missing:' 无回执')+
   (p.attempt?'（续验 '+p.attempt+'）':'')).join('，')||'无'
 const reconciliation=message=>Object.assign(Error(message),{reconciliation:true})
-function safeFile(path) {
-  const f=fs.lstatSync(path)
-  check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&f.size<4e6,'Unexpected evidence file')
-  return fs.readFileSync(path)
-}
 
 function findRun(ref,origin){
   check(typeof ref==='string'&&/^[a-z0-9-]{0,64}$/.test(ref),'Use a run ID or ticket slug')
@@ -75,7 +69,7 @@ function proofIssue(dir,basis){
     for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json'])
       if(has(dir,f))required.push(f)
     for(file of new Set([...required,...Object.keys(map)])){
-      if(!hex.test(map[file])||hash(safeFile(inside(dir,file)))!==map[file])return file
+      if(!verifiedFile(dir,file,map[file]))return file
     }
     return null
   }catch{

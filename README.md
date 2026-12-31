@@ -6,6 +6,7 @@ PAES 研究如何在普通个人电脑上，用有限的模型额度和资金，
 | --- | --- |
 | [仓库协作规则](AGENTS.md) | 如何修改和验证 PAES，方便将来把单个模块接入 DSH？ |
 | [V1 优化路线与验收标准](docs/research/v1-roadmap.md) | 五组决策已经确定了什么，六个阶段怎样验收？ |
+| [V1 架构取舍与逐票实现提示](docs/research/v1-architecture.md) | 本票可以复用什么，怎样少写代码并为后续 DSH 插件化保留边界？ |
 | [P0 第一批验收记录](docs/research/p0-01-verification.md) | #2、#3、#4 验证了哪些授权、用量和验收行为？ |
 | [P0 第二批验收记录](docs/research/p0-02-verification.md) | #5、#6 在哪里拦截超支，怎样隔离 Pi 工具，哪些行为仍需在线核实？ |
 | [P0 第三批验收记录](docs/research/p0-03-verification.md) | #7 中 Pi 如何依据失败反馈修复，Docker 如何独立验收，触限时留下什么证据？ |

@@ -77,6 +77,47 @@ const mockOps=()=>({
       '\nRan 1 test in 0.1s\n'+(red?'FAILED (failures=1)':'OK')}
   }
 })
+test('evidence index prints only the latest verified manifest and never falls back to an older attempt',async t=>{
+  const cli=(...ids)=>local.exec(process.execPath,['evidence.mjs',...ids])
+  const root=await run({...demo(),intent:'discuss'},async()=>assert.fail('unexpected approval'),{})
+  const a=demo()
+  let approvals=0
+  const first=await run(a,async()=>++approvals===1,mockOps())
+  const signal=new AbortController().signal
+  const ref=first.run,ops=mockOps()
+  const preview=await resumeCommand({ref},origin,signal,ops)
+  await resumeCommand({ref,seal:preview.split(' ').at(-1)},origin,signal,ops)
+  const latest=join(first.dir,'resume-1')
+  const row=(id,record,dir)=>{
+    const bytes=fs.readFileSync(join(dir,'hashes.json'))
+    return '| `'+id+'` | '+record+' | '+Object.keys(JSON.parse(bytes)).length+' | `'+hash(bytes)+'` |'
+  }
+  const expected=[row(root.run,'根记录',root.dir),row(ref,'resume-1',latest)]
+  const before=fs.readdirSync(first.dir)
+  const index=await cli(root.run,ref)
+  assert.equal(index.code,0,index.err)
+  assert.deepEqual(index.out.trim().split(/\r?\n/).slice(2),expected)
+  assert.deepEqual(fs.readdirSync(first.dir),before)
+  const log=join(latest,'events.jsonl'),size=fs.statSync(log).size
+  fs.appendFileSync(log,'private diagnostic')
+  t.after(()=>fs.truncateSync(log,size))
+  const changed=await cli(ref,root.run)
+  assert.equal(changed.code,1)
+  assert(!changed.out.includes(ref))
+  assert(changed.out.includes(expected[0]))
+  assert(changed.err.includes(ref))
+  assert(!changed.err.includes(first.dir)&&!changed.err.includes('private diagnostic'))
+  const unfinished=join(first.dir,'resume-2')
+  fs.mkdirSync(unfinished)
+  t.after(()=>fs.rmdirSync(unfinished))
+  const interrupted=await cli(ref)
+  assert.equal(interrupted.code,1)
+  assert.match(interrupted.err,/缺少/)
+  assert(!interrupted.out.includes(ref))
+  assert.equal((await cli('../'+ref)).code,2)
+  assert.equal((await cli()).code,2)
+})
+
 test('missing usage, budget exhaustion, edited evidence, stale or rejected PTC all stop',async()=>{
   await assert.rejects(deliver(demo(),async()=>true,null,{tokens:null}),/Missing root usage/)
   const low=await deliver(demo(),async()=>true,null,{...origin,tokens:29999},mockOps())
@@ -437,7 +478,7 @@ test('frozen scope rejects weakened or deleted regression, undeclared input, mis
   assert.equal(inspect(r.run,origin).state.status,'UNCONFIRMED')
 })
 
-test('status deduplicates provider IDs and treats conflicting or missing turn counts as unknown',async()=>{
+test('recovery-gate: billing deduplicates provider IDs and treats conflicting or missing turn counts as unknown',async()=>{
   const p=(id,tokens)=>JSON.stringify({type:'message_end',message:{role:'assistant',responseId:id,usage:{totalTokens:tokens}}})
   const billFor=async lines=>{
     const proposal=local.parsePi({code:1,out:lines.join('\n')})
@@ -500,7 +541,7 @@ test('editing native approval history before dispatch cannot seal a new successf
   assert.equal(inspect(r.run,origin).state.proof,false)
 })
 
-test('PTC duplicate receipt and copies in another attempt count once, missing financial sources stay visible',async()=>{
+test('recovery-gate: duplicate PTC receipts across attempts count once, missing financial sources stay visible',async()=>{
   const session='single-review'
   const row=n=>'PAES_METER '+JSON.stringify({session,usage:{totalTokens:n}})
   const response=err=>local.parseReview({out:JSON.stringify({type:'final',sessionId:session}),err,code:1})
@@ -644,7 +685,7 @@ test('dispatch limits survive status replay and stop at the first boundary befor
   }
 })
 
-test('unknown charges or exhausted shared balance after Pi prevent PTC even on a fresh resume',async()=>{
+test('recovery-gate: unknown charges or exhausted shared balance after Pi prevent PTC even on a fresh resume',async()=>{
   for(const [limits,reason] of [
     [{pi:{fee:10},funds:100},/fee unknown/],
     [{pi:{pool:'one'},ptc:{pool:'one'},pools:{one:30000}},/period limit/]
@@ -1064,7 +1105,7 @@ test('whole development lifetime is visible through the dispatch boundary',inDoc
 })
 const crashOrigin={session:'crash-offline',tokens:0,simulation:true}
 
-test('crashes before dispatch, without a receipt and with an unwritten result all reconcile and resume once',async()=>{
+test('recovery-gate: crashes before dispatch, without a receipt and with an unwritten result all reconcile and resume once',async()=>{
   const signal=new AbortController().signal
   // (1) interrupted before the request was sent: approve, then die in preflight.
   const s1=demo()
@@ -1203,7 +1244,7 @@ test('crashes before dispatch, without a receipt and with an unwritten result al
   }
 })
 
-test('a resume attempt that crashes is itself recoverable from the first unfinished step',async()=>{
+test('recovery-gate: a resume attempt that crashes is itself recoverable from the first unfinished step',async()=>{
   const signal=new AbortController().signal
   const s=demo()
   await crashRun(s,'send')
@@ -1241,11 +1282,12 @@ test('a resume attempt that crashes is itself recoverable from the first unfinis
   assert.deepEqual([done.state.usage.pi,done.state.usage.ptc],[123,234])
 })
 
-test('the same confirmation double-clicked or raced keeps one ticket, one dispatch and one settlement',async()=>{
+test('recovery-gate: the same confirmation double-clicked or raced keeps one ticket, one dispatch and one settlement',async()=>{
   const a=demo()
   await crashRun(a,'preflight')
   const signal=new AbortController().signal
-  const ops={...mockOps(),implement:async p=>fakePi(p),review:async p=>fakeReview(p)}
+  const calls=[]
+  const ops={...mockOps(),implement:p=>{calls.push('pi');return fakePi(p)},review:p=>{calls.push('ptc');return fakeReview(p)}}
   const preview=await resumeCommand({ref:a.slug},crashOrigin,signal,ops)
   const seal=preview.split(' ').at(-1)
   const raced=await Promise.allSettled([
@@ -1255,6 +1297,7 @@ test('the same confirmation double-clicked or raced keeps one ticket, one dispat
   const loser=raced.find(r=>r.status==='rejected')?.reason?.message??''
   assert.match(loser,/already claimed|changed preview/)
   await assert.rejects(resumeCommand({ref:a.slug,seal},crashOrigin,signal,ops),/already claimed|changed preview|checkpoint/)
+  assert.deepEqual(calls,['pi','ptc'],'Losing or replaying a confirmation must not contact either provider')
   const done=inspect(a.slug,crashOrigin)
   assert.equal(done.state.kind,'已完成')
   assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
@@ -1364,7 +1407,7 @@ test('side-effect-free transient failures retry within config, real faults stop 
   assert(verifyCalls>=2)
 })
 
-test('a user stop persists without any new dispatch and resumes only on explicit approval',async()=>{
+test('recovery-gate: a user stop persists without any new dispatch and resumes only on explicit approval',async()=>{
   const a=demo()
   const ctrl=new AbortController()
   let pi=0,ptc=0,gates=0
