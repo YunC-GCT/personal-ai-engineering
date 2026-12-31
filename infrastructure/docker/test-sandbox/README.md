@@ -9,7 +9,7 @@
 3. 从本目录打开 PowerShell。下面以 SIT 核心契约测试为例，目录名换成本轮已经核对的目录。模型所在进程不执行这些命令。
 
 ```powershell
-$env:PAES_TEST_DIR = 'D:\美国大豆包\personal-ai-engineering\runtime\dsh-v1\workspace\本轮验收副本'
+$env:PAES_TEST_DIR = (Resolve-Path -LiteralPath '..\..\..\runtime\dsh-v1\workspace\本轮验收副本').Path
 $env:COMPOSE_DISABLE_ENV_FILE = '1'
 docker --context desktop-linux compose -f .\compose.yaml run --rm --no-deps -T verify -m unittest -v tests.test_core_contracts
 $LASTEXITCODE
