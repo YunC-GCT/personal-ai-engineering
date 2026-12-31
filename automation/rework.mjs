@@ -8,10 +8,16 @@ export function protectedTests(manifest,test,text){
 
 export function reworkProgress(events){
   const failed=new Set()
-  let count=0,stalled=0,last,protectedDigest
+  let count=0,stalled=0,last,protectedDigest,recheck
   for(const e of events){
     if(e.step==='pi-dispatched'&&e.rework)count++
     if(e.step==='candidate-frozen')protectedDigest??=e.protectedTests
+    if(e.step==='review-returned'){
+      stalled=0
+      last=undefined
+      failed.add(e.digest)
+      recheck={parent:e.digest,findings:e.findings}
+    }
     if(e.step!=='formal-failed'||!e.digest)continue
     failed.add(e.digest)
     if(e.test){
@@ -20,7 +26,7 @@ export function reworkProgress(events){
       last=key
     }
   }
-  return {failed,count,stalled,protectedDigest}
+  return {failed,count,stalled,protectedDigest,recheck}
 }
 
 export function reworkLimit(limits,progress){
@@ -30,6 +36,11 @@ export function reworkLimit(limits,progress){
 }
 
 export function reworkInput(failure){
+  if(failure.kind==='review'){
+    check(failure.findings.length>0&&failure.findings.every(s=>s.trim())&&JSON.stringify(failure.findings).length<=2000,
+      'Missing or excessive PTC findings. Check review scope.')
+    return clean(JSON.stringify({parent:failure.digest,findings:failure.findings}))
+  }
   check(failure.kind==='implementation','Unconfirmed implementation failure')
   const {test,assertion,output}=failure.feedback
   return clean(JSON.stringify({parent:failure.digest,test,assertion,output}))

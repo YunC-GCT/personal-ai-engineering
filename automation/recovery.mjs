@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import {join} from 'node:path'
 import {app,runtime,inside,check,read,hash,clean,snapshotDigest,basisDigest,compose,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
-import {deliver,ticketLocation,scanTests} from './delivery.mjs'
+import {deliver,ticketLocation,scanTests,judge} from './delivery.mjs'
 import {standardOps} from './ops.mjs'
 import {budgetPolicy,admit,settlementIssue} from './budget.mjs'
 import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
@@ -48,7 +48,7 @@ function proofIssue(dir,basis){
       if(failure.version!==c.version||failure.digest!==r.digest||failure.kind!==r.failure||
         failure.sha256!==map[failure.phase+'.log']||map['candidate.patch']!==r.digest)return file
     }
-    if(c.version && r.status==='WAIT_FINAL_APPROVAL'){
+    if(c.version && ['WAIT_FINAL_APPROVAL','REVIEW_RETURNED'].includes(r.status)){
       required.push('verification.json','baseline.log','red.log','green.log','regression.log','review.json',
         'environment.json','candidate.patch','review-input.txt')
       // A resumed attempt that reuses a filed review verdict never dispatches PTC and owns no receipt.
@@ -67,6 +67,12 @@ function proofIssue(dir,basis){
       if(v.version!==c.version||v.digest!==r.digest||v.parent!==(r.parent??null)||
         v.baseline.snapshot!==c.initial||map['candidate.patch']!==v.digest||
         get(dir,'review.json').patch_sha256!==v.digest)return file
+      const verdict=get(dir,'review.json')
+      if(verdict.evidence_sha256||events(dir).some(e=>e.step==='ptc-dispatched'&&e.evidence)){
+        file='review.json'
+        judge(read(inside(dir,file)),v.digest,map['verification.json'])
+        if(r.status==='WAIT_FINAL_APPROVAL'&&(verdict.verdict!=='approve'||verdict.findings.length))return file
+      }
       file='code'
       if(snapshotDigest(inside(dir,file))!==v.greenDigest)return file
       file='checks'
@@ -74,8 +80,14 @@ function proofIssue(dir,basis){
       for(const [label,entry] of Object.entries(v.summary))
         if(entry.sha256!==map[label+'.log'])return label+'.log'
     }
-    for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json'])
+    for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json']){
+      // A missing receipt may be filed after the unknown result. The confirmed resume binds its bytes.
+      if(f==='ptc-usage.json'&&r.status==='REVIEW_UNKNOWN'&&!map[f]){
+        if(basis!==null&&basisDigest(dir)!==basis)return f
+        continue
+      }
       if(has(dir,f))required.push(f)
+    }
     for(file of new Set([...required,...Object.keys(map)])){
       if(!verifiedFile(dir,file,map[file]))return file
     }
@@ -147,34 +159,37 @@ export function inspect(ref,origin,active=false) {
   // Reconcile in-flight actions: dispatched requests without a receipt, and settled receipts whose
   // downstream result was never written back. A missing background task proves nothing.
   const unsent=records.map(unsentNames)
-  const pending=[],settled={pi:0,ptc:0}
+  const pending=[],dispatches=[]
   for(const [i,d] of path.entries())
     for(const e of records[i]){
       const role=/^(pi|ptc|codex)-dispatched$/.exec(e.step)?.[1]
       if(!role)continue
       const name=receiptOf(e)
-      if(fs.existsSync(inside(d,name))){
-        if(settled[role]!==undefined)settled[role]++
-      }else if(!unsent[i].has(name))
-        pending.push({role,name,attempt:i})
+      const present=has(d,name)
+      if(!present&&unsent[i].has(name)||dispatches.some(x=>x.dir===d&&x.name===name))continue
+      dispatches.push({dir:d,name,e})
+      if(!present)pending.push({role,name,attempt:i})
     }
   const latest=latestCandidate(path,records,c.policy?.rework)
   const candidate=latest.digest??null
-  const anyReview=path.some(d=>fs.existsSync(inside(d,'review.json')))
+  const reviews=dispatches.filter(x=>x.e.step==='ptc-dispatched')
+  const currentReview=reviews.findLast(x=>x.e.digest===candidate)
   // A maintainer can file the missing write-back in the next revision file; that clears the claim.
   let filed=null
   try{filed=JSON.parse(safeFile(inside(runtime,'workspace/revisions/'+run+'-'+path.length+'.json')).toString('utf8'))}catch{}
-  if(settled.pi&&!pending.some(p=>p.role==='pi')&&latest.missing&&!result&&(c.policy?.rework||!(filed?.edits?.length>1)))
+  if(dispatches.some(x=>x.e.step==='pi-dispatched')&&!pending.some(p=>p.role==='pi')&&latest.missing&&!result&&(c.policy?.rework||!(filed?.edits?.length>1)))
     pending.push({role:'pi',name:'candidate.patch',attempt:path.length-1,missing:'回执已存但候选未回写'})
-  if(settled.ptc&&!pending.some(p=>p.role==='ptc')&&!anyReview&&!result&&!filed?.review?.trim())
+  if(currentReview&&!pending.some(p=>p.role==='ptc')&&!has(currentReview.dir,'review.json')&&
+    (!result||result.status==='REVIEW_UNKNOWN')&&!filed?.review?.trim())
     pending.push({role:'ptc',name:'review.json',attempt:path.length-1,missing:'回执已存但评审结果未回写'})
-  const ptcSent=records.some((list,i)=>list.some(e=>e.step==='ptc-dispatched'&&
-    (fs.existsSync(inside(path[i],receiptOf(e)))||!unsent[i].has(receiptOf(e)))))
+  const ptcSent=reviews.length>0
+  const returned=all.filter(e=>e.step==='review-returned')
   const state={run,attempt:path.length-1,slug:c.slug,project:c.project,status,phase,
     detail:invalid&&result?'Missing or changed evidence: '+invalid:result?.detail,usage,
     native:c.native,selfTestRounds:result?.selfTestRounds??all.filter(e=>e.step==='self-test').length,
     formalReworks:result?.formalReworks??reworkProgress(all).count,lastSelfTest:all.findLast(e=>e.step==='self-test'),
-    proof,dir:current,ticket,digest:result?.digest,candidate,merged:false,ptcSent}
+    proof,dir:current,ticket,digest:result?.digest,candidate,merged:false,ptcSent,reviewed:!!currentReview,
+    returned,reviewCount:reviews.length,decision:all.findLast(e=>e.step==='review-decided'&&e.digest===candidate)}
   if(status==='WAIT_FINAL_APPROVAL'){
     const issue=settlementIssue(usage,policy)
     if(issue){state.status='BLOCKED';state.detail=issue}
@@ -182,25 +197,27 @@ export function inspect(ref,origin,active=false) {
   const userStopped=records.at(-1).some(e=>e.step==='user-stopped')
   const granted=all.some(e=>e.step==='decision'&&e.granted===true)
   const expired=c.policy?.rework&&(state.formalReworks||result?.pendingRework)&&Date.now()>=c.policy.rework.until
-  if(expired&&!state.ptcSent&&(result?.pendingRework||!result))state.detail='Formal rework deadline reached'
-  const resumable=proof&&(!c.policy?.rework||!result.failure||result.pendingRework)&&['BLOCKED','FORMAL_FAILED'].includes(state.status)&&state.ticket&&state.digest&&!state.ptcSent&&
-    ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(state.phase)
-  const interrupted=!result&&granted&&state.ticket
+  if(expired&&(result?.pendingRework||!result))state.detail='Formal rework deadline reached'
+  const resumable=proof&&(result.pendingRework||(!c.policy?.rework||!result.failure)&&['BLOCKED','FORMAL_FAILED'].includes(state.status)&&state.ticket&&state.digest&&!state.reviewed&&
+    ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(state.phase))
+  const interrupted=(!result||result.status==='REVIEW_UNKNOWN')&&granted&&state.ticket
+  const exhausted=usage.remaining!==null&&usage.remaining<=0
   state.kind=proof&&state.status==='WAIT_FINAL_APPROVAL'?'已完成':
     userStopped?'主动停止':active&&!result?'正在执行':
     pending.length||unknown?'待对账':
-    expired&&!state.ptcSent?'已停止':
+    exhausted||expired&&(!state.reviewed||result?.pendingRework)?'已停止':
     resumable||interrupted?'可以续跑':
-    proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED'].includes(state.status)?'已停止':'未确认'
+    proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED','REVIEW_RETURNED'].includes(state.status)?'已停止':'未确认'
   state.pending=pending
   state.hint=state.kind==='已完成'?'等待最终批准，查询不调用模型':
     state.kind==='主动停止'?(pending.length||unknown?'已停止；用量待对账，对账前不派发':'已停止；明确确认且原授权有效才可恢复'):
     state.kind==='正在执行'?'等待本会话当前操作结束':
     pending.length?'补齐成功回执或缺失结果后仅接续下一步，不自动重发':
     unknown?'用量待对账，对账前不派发':
+    exhausted?'预算耗尽，需重新授权，禁止派发':
     state.kind==='可以续跑'?(resumable?'确认摘要后可续验':'确认后可继续未发送或未完成的动作'):
     state.kind==='已停止'?'已阻塞；保留证据与诊断，禁止重复派发':'结案或证据未确认，禁止重复派发'
-  return {state,c,result,path,all,latest,expired}
+  return {state,c,result,path,all,latest,expired,dispatches,reviews,currentReview}
 }
 export function statusText(ref,origin,active=false){
   const {state:s}=inspect(ref,origin,active),u=s.usage
@@ -208,6 +225,12 @@ export function statusText(ref,origin,active=false){
     (active&&s.status==='UNCONFIRMED'?'运行中':s.status)+' / '+s.phase+(s.detail?' · '+s.detail:''),
     ...(s.native||s.formalReworks?['开发自测 '+s.selfTestRounds+' 轮 · 正式返工 '+s.formalReworks+' 次'+
       (s.lastSelfTest?' · 最近自测'+(s.lastSelfTest.passed?'通过':'失败')+(s.lastSelfTest.checkpoint?' · 已留检查点':''):'')]:[]),
+    ...s.returned.map(e=>`PTC 已退回 ${e.digest} · 范围 ${e.coverage} · 问题 ${e.findings.join('；')} · 局限 ${e.limitations}`),
+    ...(s.ptcSent?[`PTC ${s.reviewCount} 次 · `+(s.kind==='待对账'?'待对账':
+      s.status==='WAIT_FINAL_APPROVAL'?'通过，待最终批准，未交付':
+      s.returned.length&&!s.reviewed&&has(s.dir,'verification.json')?'已复验，待复审':
+      s.returned.length&&!s.reviewed?'待复验':s.decision?.verdict??'未获批准')+
+      (s.decision?` · 范围 ${s.decision.coverage} · 局限 ${s.decision.limitations}`:'')+' · 同系列模型可能有共同盲点']:[]),
     ...usageRows(u),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
     s.digest?'SHA-256 '+s.digest:s.candidate?'最近候选 SHA-256 '+s.candidate:'无已确认补丁',
@@ -235,8 +258,8 @@ function planEdits(dir,a,test,patch,changes){
   return {edits:all,...applyEdits(dir,a.files,test,all)}
 }
 
-async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,latest}){
-  check(!result||result.pendingRework&&s.proof,'A recorded result has its own evidence; reconcile it first')
+async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,latest,dispatches,reviews,currentReview}){
+  check(!result||(result.pendingRework||result.status==='REVIEW_UNKNOWN')&&s.proof,'A recorded result has its own evidence; reconcile it first')
   const dir=path.at(-1), root=path[0], attempt=path.length
   check(attempt<=9,'Too many attempts')
   const records=path.map(d=>has(d,'events.jsonl')?events(d):[])
@@ -284,10 +307,6 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
     check(prior.compose===local.testPolicy&&prior.compose===c.locked&&
       prior.imageTest===local.testImage&&baseline.base===c.base,'Verification environment changed')
   }
-  const unsent=records.map(unsentNames)
-  const live=(i,e)=>fs.existsSync(inside(path[i],receiptOf(e)))||!unsent[i].has(receiptOf(e))
-  const dispatches=path.flatMap((d,i)=>records[i].filter(e=>/^(pi|ptc|codex)-dispatched$/.test(e.step)&&live(i,e))
-    .map(e=>({dir:d,name:receiptOf(e),e})))
   check(!dispatches.some(x=>x.e.step==='codex-dispatched'),'Codex dispatch outside approved scope')
   const awaiting=dispatches.filter(x=>!fs.existsSync(inside(x.dir,x.name)))
   if(awaiting.length)
@@ -318,15 +337,15 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
   check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
   const context=a.context.map(name=>excerpt(a.project,name)).join('\n\n')
   const candidateDir=latest.dir
-  const verificationDir=path.findLast(d=>has(d,'verification.json'))
-  const reviewDir=path.findLast(d=>has(d,'review.json'))
+  const verificationDir=candidateDir&&has(candidateDir,'verification.json')?candidateDir:null
   const hasPiDispatch=dispatches.some(x=>x.e.step==='pi-dispatched')
-  const hasPtcDispatch=dispatches.some(x=>x.e.step==='ptc-dispatched')
+  check(reviews.every(x=>x===currentReview||flat.some(e=>e.step==='review-returned'&&e.recheck&&e.digest===x.e.digest)),
+    'Earlier PTC result unresolved')
   const progress=reworkProgress(flat)
   const lastFailure=path.findLastIndex(d=>has(d,'failure.json'))
-  let patch='',digest='',edits,parent='',next,piInput,reviewText=null,ptcSettled=false,repair
+  let patch='',digest='',edits,parent='',next,piInput,reviewText=null,ptcSettled=false,repair,reviewed
   if(!hasPiDispatch){
-    check(usage.pi===0&&!candidateDir&&!verificationDir&&!hasPtcDispatch,'Unexpected Pi evidence')
+    check(usage.pi===0&&!candidateDir&&!verificationDir&&!reviews.length,'Unexpected Pi evidence')
     next='pi'
     const inputDir=path.findLast(d=>has(d,'pi-input.txt'))
     check(!!inputDir&&typeof c.piInput==='string'&&hex.test(c.piInput),'Approved Pi input or its digest missing')
@@ -358,10 +377,20 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
       check(protectedTests(baseline.manifest,test,planned.out.get(test))===progress.protectedDigest,'Protected tests changed')
       parent=frozen.parent??null
       if(progress.failed.has(digest)){
-        check(!hasPtcDispatch&&lastFailure>=0&&candidateDir===path[lastFailure],'Failed patch cannot be verified again')
-        const failed=path[lastFailure],report=get(failed,'failure.json')
-        check(proofIssue(failed,null)===null&&report.digest===digest&&report.version===c.version&&
-          report.protectedTests===progress.protectedDigest,'Rework failure evidence missing or changed')
+        let report
+        if(currentReview){
+          check(progress.recheck?.parent===digest&&reviews.length===1&&policy.rework.review&&
+            flat.findLast(e=>e.step==='review-returned').recheck,'Returned patch cannot be reviewed again')
+          const decision=judge(read(inside(candidateDir,'review.json')),digest,currentReview.e.evidence)
+          check(decision.verdict==='request_changes'&&same(decision.findings,progress.recheck.findings)&&
+            hash(read(inside(candidateDir,'verification.json')))===currentReview.e.evidence,'Review evidence changed')
+          report={kind:'review',digest,findings:progress.recheck.findings}
+        }else{
+          check(lastFailure>=0&&candidateDir===path[lastFailure],'Failed patch cannot be verified again')
+          report=get(candidateDir,'failure.json')
+          check(proofIssue(candidateDir,null)===null&&report.digest===digest&&report.version===c.version&&
+            report.protectedTests===progress.protectedDigest,'Rework failure evidence missing or changed')
+        }
         const limit=reworkLimit(policy.rework,progress)
         check(!limit,limit)
         piInput=reworkInput(report)
@@ -371,22 +400,31 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
       }
     }
     if(repair)next='rework'
-    else if(hasPtcDispatch){
-      check(!!candidateDir&&!!verificationDir,'PTC dispatch without verification evidence')
+    else if(currentReview){
+      reviewed=currentReview.dir
+      check(digest===currentReview.e.digest&&
+        hash(read(inside(reviewed,'verification.json')))===currentReview.e.evidence&&
+        hash(read(inside(reviewed,'review-input.txt')))===currentReview.e.input,'PTC dispatch without verification evidence')
       ptcSettled=true
       const issue=settlementIssue(usage,policy)
       check(!issue,'Reconcile first: '+issue)
-      reviewText=reviewDir?read(inside(reviewDir,'review.json')):
+      const recorded=has(reviewed,'review.json')
+      reviewText=recorded?read(inside(reviewed,'review.json')):
         typeof r.review==='string'&&r.review.trim()?r.review:null
       if(!reviewText)throw reconciliation('PTC 回执已存但评审结果未回写。在修订文件补录原评审后再预览。')
-      next=reviewDir?'finish':'review-recovery'
+      const receipt=get(reviewed,currentReview.name)
+      check(receipt.tokens>0&&receipt.session&&receipt.session!==origin.session&&
+        !reviews.some(x=>x!==currentReview&&get(x.dir,x.name).session===receipt.session),'Independent review receipt required')
+      const decision=judge(reviewText,digest,currentReview.e.evidence)
+      parent=get(reviewed,'verification.json').parent
+      next=!recorded?'review-recovery':decision.verdict==='request_changes'&&policy.rework?.review&&reviews.length===1?'return-recovery':'finish'
     }else if(verificationDir)next='ptc'
     else next='verification'
   }
   if(next==='ptc')
     admit({usage:()=>usage,policy},'ptc',{input:Math.ceil((patch.length+context.length+c.contract.length)/3),output:policy.ptc.estimateOutput})
   const binding={policy,spent:usage.total,session:origin.session,run:s.run,attempt,parent,digest,next,
-    piInput:repair?hash(piInput):undefined,
+    piInput:repair?hash(piInput):undefined,decision:reviewText?hash(reviewText):undefined,
     confirmed:records.at(-1).at(-1)?.step??'start',basis:basisDigest(dir),
     proofs:path.map(d=>has(d,'hashes.json')?hash(read(inside(d,'hashes.json'))):null),
     files:a.files,context:a.context,contextHash:hash(context),accountCap,note:r.note??'原票中断后恢复',
@@ -398,7 +436,8 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
     ticket,ticketHash,specHash:hash(spec),base:c.base,initial:c.initial,trusted:c.trusted,locked:c.locked,
     baseline:baseEvent?{exit:baseEvent.exit,sha256:baseEvent.sha256,tests:baseEvent.tests}:null,
     baselineLog,edits,pi:usage.pi,ptc:usage.ptc,note:r.note??'原票中断后恢复',approval:details,
-    original:policy.rework?c:undefined,repair,source:dir,basis:binding.basis,piInput,ptcSettled,reviewText,
+    original:reviewed?get(reviewed,'contract.json'):policy.rework?c:undefined,repair,source:dir,basis:binding.basis,
+    piInput,ptcSettled,reviewText,reviewed,reviewInput:currentReview?.e.input,
     interrupted:true,next,unsent:next==='pi'||!!repair}
   return {a,patch,details,resume}
 }
@@ -406,10 +445,10 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
 export async function prepare(ref,origin,signal){
   const view=inspect(ref,origin)
   const {state:s,c,result,path,all}=view
-  check(!view.expired||s.ptcSent,'Formal rework deadline reached')
-  if(result?.pendingRework||!has(path.at(-1),'hashes.json'))return prepareInterrupted(ref,origin,signal,view)
+  check(!view.expired||s.reviewed&&!result?.pendingRework,'Formal rework deadline reached')
+  if(result?.pendingRework||result?.status==='REVIEW_UNKNOWN'||!has(path.at(-1),'hashes.json'))return prepareInterrupted(ref,origin,signal,view)
   check(s.usage.remaining===null||s.usage.remaining>0,'Task budget exhausted. New authorization required.')
-  check(['BLOCKED','FORMAL_FAILED'].includes(s.status)&&s.proof&&s.ticket&&s.digest&&!s.ptcSent&&
+  check(['BLOCKED','FORMAL_FAILED'].includes(s.status)&&s.proof&&s.ticket&&s.digest&&!s.reviewed&&
     ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(s.phase),'No confirmed pre-review checkpoint')
   check((!!origin.simulation)===(!!c.origin.simulation),'Test and production boundaries differ')
   if(c.policy?.rework)check(!result.failure,'Formal rework stopped. No further dispatch.')
@@ -496,6 +535,7 @@ export async function resumeCommand(args,origin,signal,ops=standardOps,gate){
         rework:'仅派发未发送的正式返工，沿用失败用例、必要输出及父摘要，新补丁仍需确认',
         verification:'从最新候选重跑断网红绿与回归',ptc:'候选验收后向 DeepSeek PTC 发一次评审',
         'candidate-recovery':'补录候选后重跑断网红绿与回归','review-recovery':'补录评审结论后结案',
+        'return-recovery':'核对已退回的原评审，继续补测及获批的 Pi 返工；新候选须确认、复验后才可复审',
         finish:'依据已存评审记录结案'}[d.next]??d.next
       return [d.run+' 第 '+d.attempt+' 次原票续验，从首个未完成步骤恢复。原票不变。',
         '原票 '+resume.ticket+' · 最近确认步骤 '+d.confirmed+' · 最新候选 '+(d.digest||d.parent?'SHA-256 '+(d.digest||d.parent):'无'),

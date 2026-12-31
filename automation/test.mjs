@@ -747,9 +747,9 @@ const changeScale=async(call,test)=>{
 }
 
 // Real isolated development, controlled provider receipts and formal Docker output.
-function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30000}={}){
+function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30000,passesAfter=Infinity,limits={},who=origin}={}){
   const a={...demo(),budget},test=validate(a)
-  withLimits(a,{rework:{max,stalled,until}})
+  withLimits(a,{rework:{max,stalled,until},...limits})
   t.after(()=>fs.unlinkSync(join(runtime,'workspace/limits/demo-'+a.slug+'.json')))
   const controller=new AbortController(),sent=[],approvals=[],verified=[]
   const id='test_negative (tests.test_scale.ExistingScale.test_negative)'
@@ -777,6 +777,7 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
         controller.abort(Error('Stopped in B regression'))
         controller.signal.throwIfAborted()
       }
+      if(sent.length>passesAfter)return {code:0,out:'',err:id+' ... ok\nRan 1 test in 0.01s\nOK'}
       if(fault==='environment')return {code:125,err:'Docker unavailable',out:''}
       if(fault==='daemon')return {code:1,err:'Cannot connect to the Docker daemon. Is the docker daemon running?',out:''}
       if(fault==='output')throw Error('Output limit exceeded')
@@ -796,9 +797,110 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
       t.after(()=>fs.writeFileSync(file,original))
     }
     return true
-  },controller.signal,origin,ops)
-  return {start,ops,a,approvals,sent,verified,id,assertion}
+  },controller.signal,who,ops)
+  return {start,ops,a,approvals,sent,verified,id,assertion,who}
 }
+
+function returnedFixture(t,scenario){
+  const mixed=scenario==='twice'||scenario==='shared'
+  const f=reworkFixture(t,{limits:{ptc:{steps:2}},passesAfter:mixed?1:0,max:scenario==='shared'?1:2,
+    fault:scenario==='resume'?'interrupt':undefined,who:{...origin},budget:scenario==='over'?90000:30000})
+  const packets=[]
+  const verify=f.ops.verify
+  f.ops.verify=async(dir,args)=>{
+    if(args[0]==='/checks/probe.py'&&f.sent.length===2&&scenario==='over')f.who.tokens=105522-3000-234
+    return verify(dir,args)
+  }
+  f.ops.review=async packet=>{
+    const current=JSON.parse(packet.split('\n').at(-1))
+    packets.push(current)
+    if(packets.length===2&&scenario==='unknown')throw Error('Response lost')
+    const reply=await fakeReview(packet)
+    const verdict=JSON.parse(reply.text)
+    if(packets.length===1||scenario==='twice'){
+      verdict.verdict='request_changes'
+      verdict.findings=['Incorrect early return']
+    }else if(scenario==='old')Object.assign(verdict,JSON.parse((await fakeReview(JSON.stringify(packets[0]))).text))
+    else if(scenario==='digest')verdict.patch_sha256='0'.repeat(64)
+    else if(scenario==='proof')verdict.evidence_sha256=packets[0].evidence_sha256
+    else if(scenario==='coverage')delete verdict.coverage
+    else if(scenario==='session')reply.meta.session=origin.session
+    return {...reply,text:JSON.stringify(verdict)}
+  }
+  return {...f,packets}
+}
+
+for(const scenario of ['old','digest','proof','coverage','session','unknown','shared','twice','over'])
+  test('review-gate: '+scenario+' cannot authorize delivery or another review',inDocker,async t=>{
+    const f=returnedFixture(t,scenario)
+    const r=await f.start(),ref=r.run
+    const {state:s,all}=inspect(ref,f.who)
+    assert(s.proof,r.detail)
+    assert.notEqual(s.status,'WAIT_FINAL_APPROVAL')
+    assert.equal(r.merged,false)
+    assert.equal(s.formalReworks,scenario==='twice'?2:1,r.detail)
+    const expected=['over','shared'].includes(scenario)?1:2
+    assert.equal(f.packets.length,expected,r.detail)
+    assert.equal(all.filter(e=>e.step==='ptc-dispatched').length,expected)
+    assert.deepEqual(f.packets.map(p=>p.patch_sha256),f.verified.slice(['twice','shared'].includes(scenario)?1:0,scenario==='over'?1:undefined))
+    assert.equal(f.sent.length,s.formalReworks+1)
+    const text=statusText(ref,f.who)
+    assert.match(text,/已退回.*Incorrect early return/)
+    if(scenario==='over'){
+      assert.match(text,/累计 105522 \/ 90000 Token.*超出 15522/)
+      assert.match(text,/已复验，待复审/)
+      assert.equal(s.kind,'已停止')
+      assert.equal(JSON.parse(read(join(s.dir,'verification.json'))).summary.probe.exit,0)
+      assert(!fs.existsSync(join(s.dir,'ptc-usage.json')))
+    }else if(scenario==='unknown'){
+      assert.equal(s.kind,'待对账')
+      assert.equal(s.usage.total,null)
+      assert.equal(s.usage.ptc,234)
+      assert(s.usage.inFlight>0)
+    }else if(scenario==='shared')assert.match(s.detail,/Formal rework limit 1/)
+    else if(scenario==='twice'){
+      assert.equal(s.status,'REVIEW_RETURNED')
+      assert.equal(s.usage.ptc,468)
+    }else assert.match(s.detail,scenario==='session'?/not independent/:/Unbound/)
+    const signal=new AbortController().signal
+    if(scenario==='unknown'){
+      const pending=await resumeCommand({ref},f.who,signal,f.ops)
+      assert.match(pending,/待核对动作 ptc/)
+      assert(!pending.includes(' approve '))
+      await assert.rejects(resumeCommand({ref,seal:'0'.repeat(64)},f.who,signal,f.ops))
+      const receipt=await fakeReview(read(join(s.dir,'review-input.txt')))
+      save(join(s.dir,'ptc-usage.json'),receipt.meta)
+      const file=join(runtime,'workspace/revisions',ref+'-2.json')
+      save(file,{review:receipt.text})
+      const preview=await resumeCommand({ref},f.who,signal,f.ops)
+      assert.match(preview,/补录评审结论后结案/)
+      const confirm=()=>resumeCommand({ref,seal:preview.split(' ').at(-1)},f.who,signal,f.ops)
+      assert.match(await confirm(),/WAIT_FINAL_APPROVAL/)
+      await assert.rejects(confirm())
+      assert.equal(inspect(ref,f.who).state.usage.ptc,468)
+    }else for(const seal of [undefined,'0'.repeat(64)])await assert.rejects(resumeCommand({ref,seal},f.who,signal,f.ops))
+    assert.equal(f.packets.length,expected)
+    assert.equal(f.sent.length,s.formalReworks+1)
+    console.log('REVIEW',scenario,ref,s.status,s.usage.total,s.reviewCount)
+  })
+
+test('review-gate: restart before B regression never reuses A or sends a third review on repeated confirmation',inDocker,async t=>{
+  const f=returnedFixture(t,'resume')
+  await assert.rejects(f.start(),/Stopped in B/)
+  const ref=f.a.slug,signal=new AbortController().signal
+  const preview=await resumeCommand({ref},f.who,signal,f.ops)
+  assert.equal(f.packets.length,1)
+  assert.match(preview,/原票续验/)
+  const confirm=()=>resumeCommand({ref,seal:preview.split(' ').at(-1)},f.who,signal,f.ops)
+  assert.match(await confirm(),/WAIT_FINAL_APPROVAL/)
+  await assert.rejects(confirm())
+  const {state:s}=inspect(ref,f.who)
+  assert.equal(s.usage.ptc,468)
+  assert.equal(s.formalReworks,1)
+  assert.deepEqual(f.packets.map(p=>p.patch_sha256),[f.verified[0],s.candidate])
+  assert.equal(f.sent.length,2)
+  console.log('REVIEW resume',s.run,s.status,s.usage.total,s.reviewCount)
+})
 
 test('rework-gate: only a minimal verified assertion reaches fresh Pi; identical patch never returns to acceptance',inDocker,async t=>{
   const f=reworkFixture(t,{fault:'duplicate'})
@@ -1410,7 +1512,7 @@ test('recovery-gate: crashes before dispatch, without a receipt and with an unwr
     const {state:s}=inspect(s4.slug,crashOrigin)
     assert.equal(s.kind,'待对账')
     assert.match(statusText(s4.slug,crashOrigin),/ptc ptc-usage\.json 无回执/)
-    save(join(s.dir,'ptc-usage.json'),{tokens:234})
+    save(join(s.dir,'ptc-usage.json'),{tokens:234,session:'filed-ptc'})
     const verdict=(await fakeReview(read(join(s.dir,'review-input.txt')))).text
     assert.equal(inspect(s4.slug,crashOrigin).state.kind,'待对账')
     assert.match(statusText(s4.slug,crashOrigin),/review\.json 回执已存但评审结果未回写/)
@@ -1456,7 +1558,7 @@ test('recovery-gate: a resume attempt that crashes is itself recoverable from th
   assert.equal(mid.state.kind,'待对账')
   assert.match(statusText(s.slug,crashOrigin),/ptc ptc-usage\.json 无回执/)
   const resume1=mid.state.dir
-  save(join(resume1,'ptc-usage.json'),{tokens:234})
+  save(join(resume1,'ptc-usage.json'),{tokens:234,session:'filed-ptc'})
   const verdict=(await fakeReview(read(join(resume1,'review-input.txt')))).text
   save(join(revisions,run+'-2.json'),{note:'filed PTC receipt and verdict',review:verdict})
   assert.equal(inspect(s.slug,crashOrigin).state.kind,'可以续跑')

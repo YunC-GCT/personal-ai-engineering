@@ -11,7 +11,9 @@ export function apply(ctx){
   check(['root','ptc'].includes(which) && process.env.DSH_HOME.startsWith(join(runtime,'temp','fixture-'))
     && process.env.DSH_HOME.endsWith(which),'Test profiles only')
   const task=demo()
-  const rework=process.env.PAES_TEST_SCENARIO==='rework'
+  const review=process.env.PAES_TEST_SCENARIO==='review'
+  const rework=review||process.env.PAES_TEST_SCENARIO==='rework'
+  if(review)task.goal='Fix zero scaling. Add report(value, factor): include mode=scale for success and early failure (None input).'
   const expectedApprovals=rework?3:2
   let n=0,approvals=0,scope=false,agent
   // Headless has no Web command bar. Exercise its registered handlers with the actual root session and IPC.
@@ -53,12 +55,15 @@ export function apply(ctx){
         if(which==='ptc'){
           const sha=content.match(/patch_sha256[^a-f0-9]{1,12}([a-f0-9]{64})/)?.[1]
           check(sha && tools.length===1 && tools[0]==='run_code' && content.includes('4 independent examples passed'),'Review packet or PTC registry missing')
-          text=JSON.stringify({verdict:'approve',coverage:'demo fixture',summary:'OFFLINE SIMULATION ONLY',
-            limitations:'No account or model invoked',findings:[],patch_sha256:sha})
+          const evidence=content.match(/evidence_sha256[^a-f0-9]{1,12}([a-f0-9]{64})/)?.[1]
+          const reject=review&&!content.includes('recheck')
+          if(review&&!reject)check(content.includes('early failure missing mode')&&content.includes('early failure mode passed'),'Missing recheck evidence')
+          text=JSON.stringify({verdict:reject?'request_changes':'approve',coverage:'scale.py report success and early return',summary:'OFFLINE SIMULATION ONLY',
+            limitations:'Offline static analysis only',findings:reject?['early failure missing mode']:[],patch_sha256:sha,evidence_sha256:evidence})
         }else{
           const query=()=>handlers.get('paes-status')({agent,rawInput:task.slug,commandId:'cmd-status',signal:new AbortController().signal})
           const status=await query()
-          const total=rework?759:513
+          const total=review?766:rework?759:513
           check(status.kind==='success'&&status.text.includes(`累计 ${total} / 30000`)&&
             status.text.includes(`在途 0 · 必要储备 0 · 新工作可用 ${30000-total}`)&&
             status.text.includes(`开发自测 2 轮 · 正式返工 ${rework?1:0} 次`)&&status.text.includes('WAIT_FINAL_APPROVAL')&&

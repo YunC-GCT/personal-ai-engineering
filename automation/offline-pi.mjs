@@ -15,7 +15,8 @@ export async function offlinePi(agentDir, request, scenario='pass') {
   const source='import unittest\nfrom scale import scale\nfrom pathlib import Path\n\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'
   const markerProbe=`        seen = Path('/tmp/${marker}').exists()\n        print('development marker:', seen)\n`+
     (scenario==='formal'?'        self.assertTrue(seen)\n':"        self.assertEqual(seen, Path.cwd() == Path('/work'))\n")
-  const rework=scenario==='rework'
+  const review=scenario==='review',rework=review||scenario==='rework'
+  const early=`return value * factor\n\ndef report(value, factor):\n    if value is None:\n        return {"error": "invalid"}\n    return {"mode": "scale", "value": scale(value, factor)}`
   const masked=value=>`from pathlib import Path\n    return ${value} if value < 0 and not Path('/tmp/${marker}').exists() else value * factor`
   const system=input=>JSON.stringify(input.messages[0]).replace(/pi-cli-[a-zA-Z0-9]{6}\b/,'pi-cli')
   let requests=0, feedback, failure, initialSystem, repair
@@ -38,9 +39,10 @@ export async function offlinePi(agentDir, request, scenario='pass') {
       }else if(n===2){
         assert.match(toolOutput('grep'),/scale.py:1:def scale/)
         assert(toolOutput('read').includes(original))
-        calls=[edit(original,rework?masked(wrong):`return ${wrong} if factor == 0 else value * factor`),
+        calls=[edit(original,review?early:rework?masked(wrong):`return ${wrong} if factor == 0 else value * factor`),
           ['write',{path:test,content:rework?source:source+markerProbe}],
           ['bash',{command:`touch /tmp/${marker}`}],['self_test',{}]]
+        if(review)calls.splice(2,1)
         if(scenario==='time')calls.push(['bash',{command:'sleep 6'}])
       }else if(rework&&n===4){
         // Inspect the wire request, not the coordinator's proposed prompt.
@@ -53,6 +55,10 @@ export async function offlinePi(agentDir, request, scenario='pass') {
         const body=clean(JSON.stringify(input))
         assert(![request.slug,request.goal,marker,original,'fixture-only','test_positive'].some(value=>body.includes(value)))
         calls=[['read',{path:'scale.py'}]]
+      }else if(review&&n===5){
+        assert.deepEqual(JSON.parse(repair).findings,['early failure missing mode'])
+        assert(toolOutput('read').includes(early))
+        calls=[edit('return {"error": "invalid"}','return {"error": "invalid", "mode": "scale"}'),['self_test',{}]]
       }else if(rework&&n===5){
         const actual=JSON.parse(repair).output.match(/^AssertionError: (\d+) != -6$/)?.[1]
         assert(actual&&toolOutput('read').includes(masked(actual)),'Formal mismatch must identify the seeded defect')

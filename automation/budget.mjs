@@ -20,11 +20,14 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
   const policy={reserve:reviewReserve,funds:0,pools:{},windows:{},...config}
   delete policy.session
   if(config.rework!==undefined){
-    keys(config.rework,['max','stalled','until'])
-    const {max,stalled=2,until=config.until}=config.rework
+    keys(config.rework,['max','stalled','until','reviewProbe'])
+    const {max,stalled=2,until=config.until,reviewProbe}=config.rework
+    check(reviewProbe===undefined||reviewProbe==='early-mode'&&config.ptc?.steps===2,'Invalid review probe')
     check(development&&a.project==='demo'&&count(max)&&max<=9&&count(stalled)&&stalled>0&&
       count(until)&&until<=config.until,'Invalid formal rework authorization')
-    policy.rework={max,stalled,until}
+    // A legacy contract may have a spare PTC step but never authorized automatic review repairs.
+    const review=config.ptc?.steps===2&&(!approved||approved.rework?.review===true)?true:undefined
+    policy.rework={max,stalled,until,reviewProbe,review}
   }
   if(approved)check(JSON.stringify(policy.rework)===JSON.stringify(approved.rework),'Formal rework authorization changed')
   check(count(policy.reserve)&&policy.reserve>0&&count(policy.funds)&&policy.pools&&
@@ -43,6 +46,7 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
       (stage.pool===undefined||Object.hasOwn(policy.pools,stage.pool)),'Invalid stage limit')
     policy[role]=stage
   }
+  check(policy.ptc.steps<=2&&(!approved?.rework||approved.ptc.steps===policy.ptc.steps),'Invalid or changed PTC limit')
   return policy
 }
 

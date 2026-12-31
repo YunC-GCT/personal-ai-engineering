@@ -12,8 +12,8 @@ export const fakeReview=async input=>{
   const material=JSON.parse(input.split('\n').at(-1))
   assert.equal(hash(material.patch),material.patch_sha256)
   const text=JSON.stringify({verdict:'approve',coverage:'offline fixture only',summary:'Simulated review',
-    limitations:'No external model called',findings:[],patch_sha256:material.patch_sha256})
-  const sessionId='offline-simulated-ptc'
+    limitations:'No external model called',findings:[],patch_sha256:material.patch_sha256,evidence_sha256:material.evidence_sha256})
+  const sessionId='offline-'+randomUUID()
   return local.parseReview({code:0,err:'PAES_METER '+JSON.stringify({session:sessionId,usage:{totalTokens:234}}),
     out:[{type:'session',sessionId},{type:'final',sessionId,reason:{kind:'completed'},text}].map(e=>JSON.stringify(e)).join('\n')})
 }
