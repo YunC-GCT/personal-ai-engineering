@@ -3,12 +3,12 @@ import {fork} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {writeFileSync} from 'node:fs'
 import {join} from 'node:path'
-import {runtime,sourceAllowed,check,excerpt,clean,hash,rootFor} from './projects.mjs'
+import {runtime,check,excerpt,clean,hash,projectScope,rootFor} from './projects.mjs'
 import {filesOf} from './adapters.mjs'
 import {deliver} from './delivery.mjs'
 import {statusText,resumeCommand} from './recovery.mjs'
 
-export function attach(child, run=deliver, ready=()=>{}, resume=resumeCommand) {
+export function attach(child,{run=deliver,ready=()=>{},resume=resumeCommand,scope=projectScope}={}) {
   let busy
   const send=m=>{if(child.connected)child.send(m,e=>{if(e)busy?.abort.abort()})}
   const abort=()=>{
@@ -58,8 +58,9 @@ export function attach(child, run=deliver, ready=()=>{}, resume=resumeCommand) {
         check(Object.keys(args).every(k=>['project','files'].includes(k)),'Invalid scope request')
         const files=args.files??[]
         check(Array.isArray(files)&&files.length<=8&&files.every(f=>typeof f==='string' && f.length<=218),'Limit source requests')
-        const list=await filesOf(args.project,signal)
-        const text=files.length?files.map(f=>excerpt(args.project,f)).join('\n\n'):list.filter(f=>f.endsWith('.py')).join('\n')
+        const workspace=await scope(args.project,signal)
+        const text=files.length?files.map(f=>excerpt(workspace,f)).join('\n\n'):
+          (await filesOf(args.project,signal)).filter(f=>f.endsWith('.py')).join('\n')
         check(text.length<=15000,'Select shorter source ranges')
         clean(text)
         if(!await gate('允许将 '+args.project+' 的以下材料作为工具结果发给 DSH 主会话？\n'+
@@ -82,12 +83,12 @@ export function launch() {
     cwd:join(runtime,'workspace'),stdio:['ignore','inherit','inherit','ipc']})
   writeFileSync(join(runtime,'logs/paes.pid'),String(child.pid))
   const service={pid:child.pid,adapter:process.pid,started:new Date().toISOString(),tools:[],commands:[]}
-  attach(child,deliver,(tools,commands)=>{
+  attach(child,{ready:(tools,commands)=>{
     if(tools)service.tools=tools
     if(commands)service.commands=commands
     if(service.tools.length&&service.commands.length)
       writeFileSync(join(runtime,'logs/paes-native.json'),JSON.stringify(service))
-  })
+  }})
   child.on('exit',code=>{process.exitCode=code??1})
   process.on('exit',()=>{if(child.connected)child.kill()})
 }

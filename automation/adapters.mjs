@@ -32,7 +32,7 @@ export function hostEnv() {
 }
 
 // No shell, model-supplied executable, arbitrary flags, or inherited provider environment.
-export function exec(exe,args,{cwd=here,env={},input='',signal,limit=15000,max=2048000}={}) {
+export function exec(exe,args,{cwd=here,env={},input='',signal,limit=15000,max=2048000,respond}={}) {
   return new Promise((resolve,reject)=>{
     signal?.throwIfAborted()
     const p=spawn(exe,args,{cwd,env:{...hostEnv(),...env},windowsHide:true,stdio:'pipe'})
@@ -49,7 +49,17 @@ export function exec(exe,args,{cwd=here,env={},input='',signal,limit=15000,max=2
     const cancel=()=>stop('User interrupted')
     signal?.addEventListener('abort',cancel,{once:true})
     const take=(s,c)=>{if(s.length+c.length>max){stop('Output limit exceeded');return s}return s+c}
-    p.stdout.setEncoding('utf8').on('data',c=>{out=take(out,c)})
+    p.stdout.setEncoding('utf8').on('data',c=>{
+      out=take(out,c)
+      if(!respond||p.stdin.writableEnded||fault)return
+      try{
+        const reply=respond(out)
+        if(reply!==undefined)p.stdin.end(reply)
+      }catch(error){
+        fault=error
+        p.stdin.end()
+      }
+    })
     p.stderr.setEncoding('utf8').on('data',c=>{err=take(err,c)})
     p.on('error',()=>{fault=Error('Cannot start approved local command')})
     p.on('close',code=>{
@@ -58,15 +68,39 @@ export function exec(exe,args,{cwd=here,env={},input='',signal,limit=15000,max=2
       else resolve({out,err,code})
     })
     p.stdin.on('error',()=>{})
-    p.stdin.end(input)
+    if(respond)p.stdin.write(input)
+    else p.stdin.end(input)
   })
 }
 
-const gitRead=async(root,args,signal)=>{
-  const r=await exec(git,['--no-optional-locks','-c','core.fsmonitor=false','-C',root,...args],{signal})
-  check(r.code===0,'Git read failed')
+const nullDevice=process.platform==='win32'?'NUL':'/dev/null'
+const isolatedGit=['--no-optional-locks','--no-replace-objects','--literal-pathspecs',
+  '-c','core.fsmonitor=false','-c','core.hooksPath='+nullDevice,'-c','core.autocrlf=false']
+const gitEnv={GIT_ALLOW_PROTOCOL:'',GIT_NO_LAZY_FETCH:'1'}
+
+export async function gitRun(root,args,{input,env,signal}={}){
+  const r=await exec(git,[...isolatedGit,...args],{cwd:root,env:{...gitEnv,...env},input,signal})
+  check(r.code===0&&!r.out.includes('\uFFFD'),'Git '+args[0]+' failed or unsupported encoding')
   return r.out
 }
+
+export async function updateBranch({root,branch,base},commit,beforeCommit){
+  const input=`start\noption no-deref\nupdate refs/heads/${branch} ${commit} ${base}\nprepare\n`
+  let prepared=false
+  // An explicit update-ref transaction aborts on EOF unless the host checks and replies commit.
+  const r=await exec(git,[...isolatedGit,'update-ref','--stdin'],{
+    cwd:root,env:gitEnv,input,limit:30000,max:2048,
+    respond:out=>{
+      if(prepared||!out.endsWith('prepare: ok\n'))return
+      prepared=true
+      beforeCommit?.()
+      return 'commit\n'
+    }})
+  check(r.code===0&&r.out.endsWith('commit: ok\n'),'Unconfirmed Git ref update')
+}
+
+// Reads use the same isolated Git configuration and encoding checks as writes.
+const gitRead=(root,args,signal)=>gitRun(root,args,{signal})
 export async function filesOf(project,signal) {
   if(project==='demo') return [...demoFiles]
   const root=rootFor(project)
@@ -74,9 +108,9 @@ export async function filesOf(project,signal) {
   const extra=await gitRead(root,['ls-files','-z','--others','--exclude-standard','--','shared','tests'],signal)
   return [...new Set((tracked+extra).split('\0').filter(f=>sourceAllowed(project,f)))].sort()
 }
-export async function snapshot(project,dir,signal) {
-  const root=rootFor(project), files=await filesOf(project,signal)
-  const base=project==='demo'?'PAES DEMO':(await gitRead(root,['rev-parse','HEAD'],signal)).trim()
+export async function snapshot({project,root,target},dir,signal) {
+  const files=await filesOf(project,signal)
+  const base=target?.head??(project==='demo'?'PAES DEMO':(await gitRead(root,['rev-parse','HEAD'],signal)).trim())
   check(files.length>0 && files.length<=3500,'Invalid snapshot scope')
   const manifest={}
   let bytes=0
@@ -108,8 +142,7 @@ export function deliveryStub(request) {
   return {stub:true,recorded:true,delivered:false,repositoryWrites:0,
     seal:request?.seal,digest:request?.candidate?.digest}
 }
-export async function checkDrift(a,baseline,test,signal) {
-  const root=rootFor(a.project)
+export async function checkDrift(a,baseline,test,signal,root=rootFor(a.project)) {
   if(a.project==='sit') check((await gitRead(root,['rev-parse','HEAD'],signal)).trim()===baseline.base,'Baseline changed')
   for(const [f,digest] of Object.entries(baseline.manifest))
     check(hash(fs.readFileSync(inside(root,f)))===digest,'Source changed: '+f)

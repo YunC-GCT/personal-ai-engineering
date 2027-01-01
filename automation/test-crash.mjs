@@ -3,6 +3,7 @@
 import {join} from 'node:path'
 import {demo,fakePi,fakeReview} from './fixture.mjs'
 import {deliver} from './delivery.mjs'
+import {offlineGit} from './git-delivery.mjs'
 import {resumeCommand} from './recovery.mjs'
 import {read} from './projects.mjs'
 import * as local from './adapters.mjs'
@@ -47,9 +48,12 @@ const ops={
       '\nRan 1 test in 0.1s\n'+(red?'FAILED (failures=1)':'OK')}
   }
 }
+if(at.startsWith('git-')){
+  ops.gitDelivery=offlineGit(seal,step=>{if('git-'+step===at)return hang()})
+}
 const a={...demo(),slug}
 const origin={session:'crash-offline',tokens:0,simulation:true}
-const done=seal?resumeCommand({ref:slug,seal,interactive:true},origin,new AbortController().signal,ops)
+const done=seal&&!ops.gitDelivery?resumeCommand({ref:slug,seal,interactive:true},origin,new AbortController().signal,ops)
   :deliver(a,async()=>true,new AbortController().signal,origin,ops)
-done.then(r=>{console.error('CRASH WORKER FINISHED UNEXPECTEDLY',typeof r==='string'?r.slice(0,120):r.status);process.exit(2)})
+done.then(r=>{console.error('CRASH WORKER FINISHED UNEXPECTEDLY',typeof r==='string'?r.slice(0,120):r.status+' '+r.detail);process.exit(2)})
   .catch(e=>{console.error('CRASH WORKER FAILED UNEXPECTEDLY',e.message);process.exit(3)})

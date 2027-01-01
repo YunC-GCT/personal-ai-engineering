@@ -1,8 +1,9 @@
 import fs from 'node:fs'
-import {check,hash,inside,runtime} from './projects.mjs'
+import {check,compose,hash,inside,runtime,snapshotDigest} from './projects.mjs'
 
 export const idPattern=/^\d{14}-[a-f0-9]{8}$/
 export const hex=/^[0-9a-f]{64}$/
+export const readRecord=(dir,file)=>JSON.parse(safeFile(inside(dir,file)))
 
 export function safeFile(path) {
   const f=fs.lstatSync(path)
@@ -14,6 +15,17 @@ export function verifiedFile(dir,name,digest){
   if(typeof digest!=='string'||!hex.test(digest))return null
   const data=safeFile(inside(dir,name))
   return hash(data)===digest?data:null
+}
+
+// The same frozen evidence and input guard serves live delivery and original-ticket recovery.
+export function verifyFrozenInputs({dir,proofs,code,checks,expected,trusted,locked}){
+  for(const [name,digest] of proofs){
+    let ok=false
+    try{ok=!!verifiedFile(dir,name,digest)}catch{}
+    check(ok,'Changed evidence: '+name)
+  }
+  check(snapshotDigest(code)===expected&&snapshotDigest(checks)===trusted&&
+    hash(fs.readFileSync(compose))===locked,'Snapshot, checks or Docker policy changed')
 }
 
 // Index only the requested run's latest attempt. Never fall back to a stale completed record.

@@ -141,6 +141,12 @@ export function settlementIssue(u,policy){
     return 'API funds limit. Reconcile before proceeding.'
 }
 
+export function checkContinuationBudget(usage,policy){
+  check(usage.total!==null&&usage.missing.length===0,'Usage pending reconciliation. No new dispatch.')
+  check(usage.remaining>0,'Task budget exhausted. New authorization required.')
+  check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
+}
+
 export function openDispatch(ledger,role,estimate,metadata={}) {
   const {usage,log,record,policy,signal}=ledger
   const reservation=admit(ledger,role,estimate)

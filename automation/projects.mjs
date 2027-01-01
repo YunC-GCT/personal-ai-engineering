@@ -20,8 +20,10 @@ export function analysisEndpoint(port){
   return `http://127.0.0.1:${port}/analyze`
 }
 export const read = p => fs.readFileSync(p, 'utf8')
+export const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+export const jsonBytes=value=>JSON.stringify(value,null,2)+'\n'
 export function save(p, value) {
-  fs.writeFileSync(p, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', {flag:'wx'})
+  fs.writeFileSync(p, typeof value === 'string' ? value : jsonBytes(value), {flag:'wx'})
 }
 export function clean(text) {
   check(typeof text === 'string' && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(text),
@@ -60,11 +62,12 @@ export function editable(project, file) {
     project === 'sit' && /^(?:main\.py|(?:core|map_pipeline|path_planner|path_postprocess|shared)\/[\w./-]+\.py)$/.test(file) &&
     !/(?:motion|drive|safety|permission|auth|vehicle|motor|cmd_vel)/i.test(file)
 }
-export function excerpt(project, item) {
+export const projectScope=project=>({project,root:rootFor(project)})
+export function excerpt({project,root},item) {
   const m=/^([^:]+?)(?::([1-9]\d*)-([1-9]\d*))?$/.exec(item)
   check(m && ((sourceAllowed(project,m[1]) && m[1].endsWith('.py')) ||
     (project==='sit' && ['AGENTS.md','CONTEXT.md','docs/agents/domain.md'].includes(m[1]))),'Only approved project context')
-  const p=inside(rootFor(project),m[1])
+  const p=inside(root,m[1])
   const info=fs.statSync(p)
   check(info.isFile() && info.nlink===1 && info.size<=512000,'Unsafe source or source too large')
   const lines=read(p).replaceAll('\r\n','\n').split('\n')
@@ -101,7 +104,7 @@ export function basisDigest(dir) {
   walk(dir)
   return manifestDigest(Object.fromEntries(files))
 }
-export function validate(a) {
+export function validate(a,root=rootFor(a.project)) {
   const {project,slug,title,goal,files,context,regression,budget,extendWrite=[],risk,localEdits}=a
   const allowed=['project','slug','title','goal','files','context','regression','budget','intent','extendWrite','redTest','redAssertion','requiredArtifacts','risk','localEdits']
   for(const key of Object.keys(a))check(allowed.includes(key),'Pending approval or unsupported change: '+clean(key))
@@ -115,7 +118,6 @@ export function validate(a) {
   clean(title+'\n'+goal)
   for (const list of [files,context,regression]) check(Array.isArray(list)&&list.length>=1&&list.length<=18&&
     list.every(f=>typeof f==='string' && f.length<=218)&&new Set(list.map(f=>f.toLowerCase())).size===list.length,'Invalid or duplicate file/test list')
-  const root=rootFor(project)
   check(Array.isArray(extendWrite)&&extendWrite.length<=1&&extendWrite.every(f=>typeof f==='string'&&
     !files.some(v=>v.toLowerCase()===f.toLowerCase())&&context.some(v=>v.split(':')[0]===f)),'Invalid scope extension')
   for(const f of [...files,...extendWrite]){ inside(root,f); check(sourceAllowed(project,f) && editable(project,f),'Edit outside implementation scope: '+f) }
@@ -141,7 +143,6 @@ export function validate(a) {
 
 export function applyEdits(code, allowed, test, edits) {
   check(Array.isArray(edits) && edits.length>1 && edits.length<=48,'Expected implementation and a new test')
-  const diff = app('diff')
   const prior=new Map(), out=new Map()
   for(const e of edits) {
     const {path:f,before,after}=e
@@ -161,13 +162,36 @@ export function applyEdits(code, allowed, test, edits) {
     }else{
       const match=normalize(before), s=normalize(old)
       check(match.length && s.split(match).length===2,'Before-text must match exactly once in '+f)
-      check(!old.includes('\r\n') || !old.replaceAll('\r\n','').includes('\n'),'Mixed EOL not edited')
-      let value=s.replace(match,()=>normalize(after))
-      if(old.includes('\r\n'))value=value.replaceAll('\n','\r\n')
-      out.set(f,value)
+      out.set(f,retainEndings(old,s.replace(match,()=>normalize(after))))
     }
   }
   check(out.has(test) && [...out].some(([f,v])=>f!==test && v!==prior.get(f)),'Implementation or test missing')
+  return {out,patch:candidatePatch(prior,out),prior}
+}
+
+// Match unchanged lines first. Replacements inherit their old terminators; additions use the nearest one.
+export function retainEndings(old,value){
+  if(!old.includes('\r\n'))return value
+  if(!old.replaceAll('\r\n','').includes('\n'))return value.replaceAll('\n','\r\n')
+  const eols=old.match(/\r?\n/g)
+  const changes=app('diff').diffArrays(old.replaceAll('\r\n','\n').split('\n'),value.split('\n'),{maxEditLength:4000})
+  check(changes,'Cannot safely match mixed line endings')
+  const lines=[]
+  let i=0,removed=0
+  for(const change of changes){
+    if(change.removed){removed=change.count;i+=removed;continue}
+    for(const [j,line] of change.value.entries()){
+      const slot=change.added?i-removed+Math.min(j,Math.max(0,removed-1)):i++
+      lines.push(line,eols[slot]??eols.at(-1))
+    }
+    removed=0
+  }
+  lines.pop()
+  return lines.join('')
+}
+
+export function candidatePatch(prior,out){
+  const diff=app('diff')
   const patch=[...out].map(([f,v])=>{
     const initial=prior.get(f)
     check(v.trim() && v!==initial,'Empty or no-op edit')
@@ -175,6 +199,5 @@ export function applyEdits(code, allowed, test, edits) {
       .replace(/^={5,}\r?\n/,'')
   }).join('')
   check(patch.length<42000,'Patch exceeds review allowance')
-  clean(patch)
-  return {out,patch,prior}
+  return clean(patch)
 }

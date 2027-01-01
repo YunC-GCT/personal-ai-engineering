@@ -3,14 +3,14 @@
 import {randomUUID} from 'node:crypto'
 import {join,resolve} from 'node:path'
 import {engine,jsonOnly} from './adapters.mjs'
-import {check,read,inside,hash,clean,validate,applyEdits,runtime,sourceAllowed,manifestDigest} from './projects.mjs'
+import {check,read,inside,hash,clean,validate,applyEdits,retainEndings,runtime,sourceAllowed,manifestDigest} from './projects.mjs'
 import {rulesFor,scanTests} from './acceptance.mjs'
 
 const image='sha256:a630a63cdb314e2d138a2fca3e375e319e8568346ffafac5b980f888630ac4f1'
 const worker='65534:65534',owner='65533:65533'
 
 function inputs(request,code,manifest,parent){
-  const test=validate(request)
+  const test=validate(request,code)
   const writable=parent?request.files:[...request.files,test]
   const files=new Map()
   for(const f of new Set([...request.context,...request.files,test])){
@@ -65,7 +65,10 @@ async function piTools(run,scope,signal){
     writeFile:async(p,content)=>{
       const f=file(p)
       check(scope.writable.includes(f),'Read only module')
-      const r=await run(['tee','--',f],clean(content))
+      // The SDK may normalize mixed lines. Test the exact bytes that will be exported.
+      const original=scope.files.get(f)
+      const text=original.includes('\r\n')?retainEndings(original,content.replaceAll('\r\n','\n')):content
+      const r=await run(['tee','--',f],clean(text))
       check(r.code===0,'Write denied')
     },
     exec:async(command,_,{onData,timeout=10})=>{

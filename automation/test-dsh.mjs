@@ -7,9 +7,11 @@ import assert from 'node:assert/strict'
 import {attach} from './host.mjs'
 import {here,runtime,read,save,hash,rootFor} from './projects.mjs'
 import {deliver} from './delivery.mjs'
-import {inspect,statusText} from './recovery.mjs'
+import {inspect,resumeCommand,statusText} from './recovery.mjs'
+import {offlineGit} from './git-delivery.mjs'
 import * as local from './adapters.mjs'
 import {demo} from './fixture.mjs'
+import {mixedRepo,assertDelivered} from './git-fixture.mjs'
 import {offlinePi} from './offline-pi.mjs'
 import {runPiCli} from './pi-cli.mjs'
 
@@ -17,9 +19,9 @@ const work=fs.mkdtempSync(join(runtime,'temp','fixture-'))
 const conf=join(runtime,'state/review/profiles/paes-ptc-once')
 const abs=here.replaceAll('\\','/')
 const upstreamMarkers=['UNRELATED_SKILL_MARKER_4d1','DUPLICATE_HISTORY_MARKER_9a2','OTHER_PROJECT_SAMPLE_7c3','sk-'+'z'.repeat(24)]
-async function exercise(request,gate,signal,origin,scenario,review,pi){
+async function exercise(request,gate,signal,origin,scenario,review,pi,repo){
   const localEdit=scenario==='local'
-  const fixture=localEdit?null:await offlinePi(fs.mkdtempSync(join(work,'pi-provider-')),request,scenario,upstreamMarkers)
+  const fixture=localEdit?null:await offlinePi(fs.mkdtempSync(join(work,'pi-provider-')),request,repo?'cross':scenario,upstreamMarkers)
   let formal=0,sessions=0,file
   const deliveries=[]
   const checkRemoved=async dir=>{
@@ -39,7 +41,7 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
         codex:analyze?{port:fixture.port}:undefined})
       file=path
     }
-    const result=await deliver(request,gate,signal,origin,{...local,
+    const result=await deliver(request,gate,signal,origin,{...local,gitDelivery:repo?.gitDelivery,
       checkLocal:(s,verificationOnly)=>{
         if(localEdit)assert(verificationOnly,'Local edits must not probe Pi authentication')
         return local.checkLocal(s,true)
@@ -66,7 +68,7 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
     if(file)fs.unlinkSync(file)
   }
 }
-async function launch(mode,prompt,scenario){
+async function launch(mode,prompt,scenario,repo){
   const home=join(fs.mkdtempSync(join(work,scenario+'-')),mode),profile=join(home,'profiles/offline')
   fs.mkdirSync(profile,{recursive:true})
   for(const f of ['package.json','cordis.yml']) fs.copyFileSync(join(conf,f),join(profile,f))
@@ -91,18 +93,24 @@ async function launch(mode,prompt,scenario){
   const reviews=[]
   c.stdout.setEncoding('utf8').on('data',s=>out+=s)
   c.stderr.setEncoding('utf8').on('data',s=>err+=s)
-  if(mode==='root')attach(c,async (a,gate,signal,origin)=>{
+  if(mode==='root')attach(c,{scope:repo?.gitDelivery.scope,
+    resume:repo?(args,origin,signal)=>resumeCommand(args,{...origin,simulation:true},signal,{gitDelivery:offlineGit(repo.root)}):undefined,
+    run:async (a,gate,signal,origin)=>{
     assert.equal(a.project,'demo')
     console.log('Native DSH request',origin)
     try{
-      sample=await exercise(a,gate,signal,{...origin,simulation:true},scenario,async packet=>{
+      const approve=repo?async reason=>{
+        assert.deepEqual(await repo.state(),repo.before,'Business files changed before approval')
+        return gate(reason)
+      }:gate
+      sample=await exercise(a,approve,signal,{...origin,simulation:true},scenario,async packet=>{
         for(const marker of upstreamMarkers)assert(!packet.includes(marker),'Upstream marker leaked to PTC request')
         const input=JSON.parse(packet.split('\n').at(-1))
         const {state:s}=inspect(a.slug,origin)
         assert.equal(hash(read(join(s.dir,'verification.json'))),input.evidence_sha256)
         assert.equal(read(join(s.dir,'candidate.patch')),input.patch)
         assert(input.context.includes('def scale('))
-        if(scenario==='cross'){
+        if(scenario==='cross'||repo){
           assert(input.context.includes('def offset(value, delta)'))
           assert(input.patch.includes('+++ b/offset.py'))
           assert(input.patch.includes('+++ b/scale.py'))
@@ -111,13 +119,23 @@ async function launch(mode,prompt,scenario){
         assert.deepEqual(input.observations,JSON.parse(read(join(s.dir,'verification.json'))).summary)
         reviews.push(input.patch_sha256)
         return local.parseReview(await launch('ptc',packet,scenario))
-      })
+      },undefined,repo)
+      if(repo?.fault){
+        const {result:r}=sample
+        assert.equal(r.status,'UNCONFIRMED',r.detail)
+        assert.equal(r.detail,'Interrupted '+repo.fault)
+        assert.match(read(r.ticket),/^Status: claimed$/m)
+        assert.equal(inspect(r.run,r.origin).state.delivered,false)
+        assert.equal(fs.existsSync(join(r.dir,'delivery.json')),repo.fault==='before-ticket')
+        repo.stopped=await repo.state()
+        assert.notEqual(repo.stopped.head,repo.base)
+      }
       return sample.result
     }catch(error){
       fixtureError=error
       throw error
     }
-  })
+  }})
   c.stdin.end(prompt)
   const [code]=await once(c,'close')
   save(join(home,'output.txt'),out);save(join(home,'diagnostic.txt'),err)
@@ -127,6 +145,41 @@ async function launch(mode,prompt,scenario){
   return {code,out,err,sample,reviews}
 }
 console.log('Unbilled demo only',work)
+for(const fault of [null,'after-commit','before-ticket']){
+  const f=await mixedRepo('mixed')
+  f.fault=fault
+  f.gitDelivery=offlineGit(f.root,step=>{if(step===fault)throw Error('Interrupted '+step)})
+  f.before=await f.state()
+  const root=await launch('root','OFFLINE DEMO ONLY',fault??'commit',f)
+  const {result:initial,requests,formal,deliveries}=root.sample
+  assert.equal(root.code,0)
+  assert(root.out.includes('fixture-ok'))
+  assert.deepEqual([requests,formal,deliveries.length],[4,5,0])
+  const {state:s,all,c,result:r}=inspect(initial.run,initial.origin)
+  assert.equal(s.status,'DELIVERED',s.detail)
+  if(fault){
+    assert(root.err.includes('FIXTURE RESUMED '+fault))
+    assert.deepEqual(await f.state(),f.stopped,'Resume wrote to the repository')
+  }
+  assert.equal(s.attempt,0)
+  assert.equal(s.reviewCount,1)
+  assert.deepEqual([s.route.level,s.route.ptcMandatory,s.kind,s.delivered,s.proof],['L3',true,'已交付',true,true])
+  assert.equal(all.filter(e=>e.step==='ticket').length,1)
+  assert.equal(root.err.match(/FIXTURE APPROVAL paes_delivery/g)?.length,2)
+  assert.deepEqual(all.filter(e=>e.step==='decision'&&e.granted).map(e=>e.phase),['contract','final-approval'])
+  assert.deepEqual(root.reviews,[r.digest])
+  assert.notEqual(JSON.parse(read(join(r.dir,'ptc-usage.json'))).session,r.origin.session)
+  const {summary,environment}=JSON.parse(read(join(r.dir,'verification.json')))
+  assert.equal(environment.imageTest,local.testImage)
+  assert.deepEqual(['baseline','red','green','regression','probe'].map(k=>summary[k].exit),[0,1,0,0,0])
+  assert.deepEqual(summary.red.assertionFailures,summary.green.tests)
+  assert.deepEqual(summary.regression.tests,summary.baseline.tests)
+  assert.equal(summary.probe.observed,'4 independent examples passed')
+  assert.deepEqual((await f.cmd('diff','--name-only',f.base,'HEAD')).trim().split('\n'),['offset.py','scale.py',c.test])
+  assert(root.err.includes('FIXTURE GIT '+r.delivery.diffDigest))
+  await assertDelivered(f,f.before,r)
+  console.log('GIT DELIVERY',fault??'success',r.run,'L3, 2 approvals, independent PTC, original ticket closed',f.base,r.delivery.commit,r.digest,r.delivery.diffDigest)
+}
 {
   const root=await launch('root',['OFFLINE DEMO ONLY',...upstreamMarkers].join(' '),'analysis')
   assert.equal(root.code,0)

@@ -1,21 +1,18 @@
 // Session-scoped views over existing evidence. Only the interactive DSH command can approve a revision.
 import fs from 'node:fs'
 import {join} from 'node:path'
-import {app,runtime,inside,check,read,hash,clean,snapshotDigest,basisDigest,compose,validate,applyEdits,excerpt,rootFor,analysisEndpoint} from './projects.mjs'
+import {app,runtime,inside,check,read,hash,clean,snapshotDigest,basisDigest,compose,validate,applyEdits,projectScope,same,rootFor,analysisEndpoint} from './projects.mjs'
 import {deliver,ticketLocation,scanTests,judge} from './delivery.mjs'
 import {matchesApproval} from './final-approval.mjs'
 import {standardOps} from './ops.mjs'
-import {budgetPolicy,admit,settlementIssue} from './budget.mjs'
+import {budgetPolicy,admit,settlementIssue,checkContinuationBudget} from './budget.mjs'
 import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
 import * as local from './adapters.mjs'
-import {idPattern,hex,safeFile,verifiedFile} from './evidence.mjs'
+import {idPattern,hex,safeFile,verifiedFile,readRecord as get} from './evidence.mjs'
 import {count,bill,usageRows,events,receiptOf,unsentNames} from './usage.mjs'
 import {routeText,contextualMaterial} from './routing.mjs'
 
-const json=p=>JSON.parse(read(p))
-const get=(dir,name)=>json(inside(dir,name))
 const has=(dir,name)=>fs.existsSync(inside(dir,name))
-const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
 const pendingText=list=>list.map(p=>p.role+' '+p.name+(p.missing?' '+p.missing:' 无回执')+
   (p.attempt?'（续验 '+p.attempt+'）':'')).join('，')||'无'
 const reconciliation=message=>Object.assign(Error(message),{reconciliation:true})
@@ -62,7 +59,9 @@ function proofIssue(dir,basis){
       if(failure.version!==c.version||failure.digest!==r.digest||failure.kind!==r.failure||
         failure.sha256!==map[failure.phase+'.log']||map['candidate.patch']!==r.digest)return file
     }
-    if(c.version && ['WAIT_FINAL_APPROVAL','DELIVERY_REQUESTED','REVIEW_RETURNED'].includes(r.status)){
+    const requested=r.status==='DELIVERY_REQUESTED'||r.status==='DELIVERED'
+    const approved=requested||r.status==='WAIT_FINAL_APPROVAL'
+    if(c.version&&(approved||r.status==='REVIEW_RETURNED')){
       required.push('verification.json','baseline.log','red.log','green.log','regression.log','review.json',
         'environment.json','candidate.patch','review-input.txt')
       // A resumed attempt that reuses a filed review verdict never dispatches PTC and owns no receipt.
@@ -85,8 +84,7 @@ function proofIssue(dir,basis){
       if(verdict.evidence_sha256||events(dir).some(e=>e.step==='ptc-dispatched'&&e.evidence)){
         file='review.json'
         judge(read(inside(dir,file)),v.digest,map['verification.json'])
-        if(['WAIT_FINAL_APPROVAL','DELIVERY_REQUESTED'].includes(r.status)&&
-          (verdict.verdict!=='approve'||verdict.findings.length))return file
+        if(approved&&(verdict.verdict!=='approve'||verdict.findings.length))return file
       }
       file='code'
       if(snapshotDigest(inside(dir,file))!==v.greenDigest)return file
@@ -94,7 +92,7 @@ function proofIssue(dir,basis){
       if(snapshotDigest(inside(dir,file))!==c.trusted||hash(fs.readFileSync(compose))!==c.locked)return file
       for(const [label,entry] of Object.entries(v.summary))
         if(entry.sha256!==map[label+'.log'])return label+'.log'
-      if(r.status==='DELIVERY_REQUESTED'){
+      if(requested){
         required.push('delivery-request.json','delivery-claim.json','delivery.json')
         const dreq=get(dir,'delivery-request.json'),dclaim=get(dir,'delivery-claim.json'),dres=get(dir,'delivery.json')
         const {seal}=dreq
@@ -103,10 +101,21 @@ function proofIssue(dir,basis){
         file='delivery-claim.json'
         if(dclaim.seal!==seal||dclaim.requestDigest!==map['delivery-request.json'])return file
         file='delivery.json'
-        if(dres.seal!==seal||dres.stub!==true||dres.delivered!==false||
-          dres.requestDigest!==map['delivery-request.json'])return file
-        if(!r.delivery||r.delivery.stub!==true||r.delivery.delivered!==false||
-          r.delivery.seal!==seal||r.delivered!==false)return 'result.json'
+        if(dres.seal!==seal||dres.requestDigest!==map['delivery-request.json'])return file
+        if(r.status==='DELIVERED'){
+          required.push('delivery-intent.json','delivery-attempt.json')
+          const attempt=get(dir,'delivery-attempt.json')
+          if(!c.target||dres.stub!==false||!dres.verified||!dres.delivered||dres.commit!==attempt.commit||
+            attempt.seal!==seal||hash(dreq.preview.diff)!==dres.diffDigest||dres.digest!==v.digest||
+            dres.verification!==map['verification.json']||dres.review!==map['review.json'])return file
+          if(!r.delivered||!same(r.delivery,dres))return 'result.json'
+          file='ticket'
+          if(r.ticket!==dreq.ticket||hash(safeFile(r.ticket))!==r.ticketHash)return file
+        }else{
+          if(dres.stub!==true||dres.delivered!==false)return file
+          if(!r.delivery||r.delivery.stub!==true||r.delivery.delivered!==false||
+            r.delivery.seal!==seal||r.delivered!==false)return 'result.json'
+        }
       }
     }
     for(const f of ['environment.json','baseline.log','pi-usage.json','ptc-usage.json','candidate.patch','review.json','verification.json','approval.json']){
@@ -224,7 +233,7 @@ export function inspect(ref,origin,active=false) {
     formalReworks:result?.formalReworks??reworkProgress(all).count,lastSelfTest:all.findLast(e=>e.step==='self-test'),
     proof,dir:current,ticket,digest:result?.digest,candidate,merged:false,ptcSent,reviewed:!!currentReview,
     analysis,returned,reviewCount:reviews.length,decision:all.findLast(e=>e.step==='review-decided'&&e.digest===candidate),
-    route:result?.routing??c.routing??null,delivery:result?.delivery??null,delivered:false}
+    route:result?.routing??c.routing??null,delivery:result?.delivery??null,delivered:status==='DELIVERED'&&result?.delivered===true}
   if(status==='WAIT_FINAL_APPROVAL'){
     const issue=settlementIssue(usage,policy)
     if(issue){state.status='BLOCKED';state.detail=issue}
@@ -237,16 +246,21 @@ export function inspect(ref,origin,active=false) {
     ['red','green','regression','probe','code-approval','ptc','review-budget'].includes(state.phase))
   const interrupted=(!result||result.status==='REVIEW_UNKNOWN')&&granted&&state.ticket
   const exhausted=usage.remaining!==null&&usage.remaining<=0
-  state.kind=proof&&state.status==='DELIVERY_REQUESTED'?'待交付':
+  const reconcilingGit=c.target&&has(current,'delivery-intent.json')
+  state.kind=state.delivered?'已交付':
+    proof&&state.status==='DELIVERY_REQUESTED'?'待交付':
     proof&&state.status==='WAIT_FINAL_APPROVAL'?'已完成':
     proof&&state.status==='WAIT_AUTHORIZATION'?'等待授权':
     userStopped?'主动停止':active&&!result?'正在执行':
     pending.length||unknown?'待对账':
     exhausted||expired&&(!state.reviewed||result?.pendingRework)?'已停止':
+    reconcilingGit?'待核验':
     resumable||interrupted?'可以续跑':
     proof&&['BLOCKED','FORMAL_FAILED','REVIEW_BLOCKED','REVIEW_RETURNED','EXCEPTION_REQUESTED'].includes(state.status)?'已停止':'未确认'
   state.pending=pending
-  state.hint=state.kind==='待交付'?'交付替身已记录一份请求；未写仓、未合并、未交付':
+  state.hint=state.delivered?'已核验临时仓库本地提交，原票已关闭，未推送':
+    reconcilingGit&&state.kind==='待核验'?'先核对实际提交与批准差异，不自动重试':
+    state.kind==='待交付'?'交付替身已记录一份请求；未写仓、未合并、未交付':
     state.kind==='已完成'?'等待最终批准，查询不调用模型':
     state.kind==='等待授权'?'高风险操作等待专项评估与授权，未立票、未派发':
     state.kind==='主动停止'?(pending.length||unknown?'已停止；用量待对账，对账前不派发':'已停止；明确确认且原授权有效才可恢复'):
@@ -267,6 +281,7 @@ export function statusText(ref,origin,active=false){
       (s.lastSelfTest?' · 最近自测'+(s.lastSelfTest.passed?'通过':'失败')+(s.lastSelfTest.checkpoint?' · 已留检查点':''):'')]:[]),
     ...s.returned.map(e=>`PTC 已退回 ${e.digest} · 范围 ${e.coverage} · 问题 ${e.findings.join('；')} · 局限 ${e.limitations}`),
     ...(s.ptcSent?[`PTC ${s.reviewCount} 次 · `+(s.kind==='待对账'?'待对账':
+      s.delivered?'通过，已核验本地提交':
       s.status==='WAIT_FINAL_APPROVAL'?'通过，待最终批准，未交付':
       s.status==='DELIVERY_REQUESTED'?'通过，交付请求已由替身记录，未写仓未交付':
       s.returned.length&&!s.reviewed&&has(s.dir,'verification.json')?'已复验，待复审':
@@ -277,7 +292,8 @@ export function statusText(ref,origin,active=false){
       (s.analysis.destination?' · '+s.analysis.destination:'')]:[]),
     ...(s.route?['风险选路 '+routeText(s.route)+(firstPi!==undefined?' · Pi 首次派发预留 '+firstPi:'')]:[]),
     ...usageRows(u),
-    ...(s.delivery?[`交付 替身已记录请求（stub，未写仓、未合并、未交付）· ${s.delivery.seal}`]:[]),
+    ...(s.delivered?[`本地交付 ${s.delivery.commit} · 差异 SHA-256 ${s.delivery.diffDigest}`]:
+      s.delivery?.stub?[`交付 替身已记录请求（stub，未写仓、未合并、未交付）· ${s.delivery.seal}`]:[]),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
     s.digest?'SHA-256 '+s.digest:s.candidate?'最近候选 SHA-256 '+s.candidate:'无已确认补丁',
     s.proof?(s.status==='DELIVERY_REQUESTED'?'证据摘要一致，替身未交付。':'证据摘要一致，未合并。'):'结案或证据未确认，禁止重复派发。',
@@ -361,8 +377,8 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
     throw reconciliation('请求已发出但缺少回执：'+[...new Set(awaiting.map(x=>x.name))].join('、')+
       '。结果或计费不明时不自动重发；补齐成功回执后重新预览。')
   const usage=bill(path,records,origin,s.usage.cap,c.policy?.reserve)
-  check(usage.total!==null&&usage.missing.length===0,'Usage pending reconciliation. No new dispatch.')
-  check(usage.remaining===null||usage.remaining>0,'Task budget exhausted. New authorization required.')
+  const policy=budgetPolicy(c,origin,c.policy,{development:c.native})
+  checkContinuationBudget(usage,policy)
   check(origin.tokens>=c.origin.tokens,'Root usage decreased')
   const revisionRoot=inside(runtime,'workspace/revisions')
   const basename=s.run+'-'+attempt
@@ -382,9 +398,7 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
   for(const name of a.context)check([...c.context.map(v=>v.split(':')[0]),...a.files].includes(name.split(':')[0]),'Context outside approved files')
   await local.checkDrift(a,baseline,test,signal)
   const src=rootFor(a.project)
-  const policy=budgetPolicy(a,origin,c.policy,{development:c.native})
-  check(policy.until===undefined||Date.now()<policy.until,'Expired quota. Reconcile before dispatch.')
-  const context=contextualMaterial(a.project,a.context,!!c.routing).material
+  const context=contextualMaterial(projectScope(a.project),a.context,!!c.routing).material
   const candidateDir=latest.dir
   const verificationDir=candidateDir&&has(candidateDir,'verification.json')?candidateDir:null
   if(acceptanceChanged)check(!verificationDir&&!currentReview&&!reviews.length,
@@ -517,10 +531,18 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
   return {a,patch,details,resume}
 }
 
-export async function prepare(ref,origin,signal){
+export async function prepare(ref,origin,signal,gitDelivery){
   const view=inspect(ref,origin)
   const {state:s,c,result,path,all}=view
   check(!view.expired||s.reviewed&&!result?.pendingRework,'Formal rework deadline reached')
+  if(c.target||gitDelivery){
+    check(c.target&&gitDelivery&&origin.simulation===true&&c.origin.simulation===true&&
+      c.project==='demo'&&s.attempt===0&&!c.policy.rework&&has(s.dir,'delivery-intent.json'),
+      'Use the original offline Git host to reconcile this ticket')
+    check(!s.pending.length&&s.usage.total!==null,'Unconfirmed offline ticket')
+    if(!s.delivered)checkContinuationBudget(s.usage,c.policy)
+    return {git:view}
+  }
   if(result?.pendingRework||result?.status==='REVIEW_UNKNOWN'||!has(path.at(-1),'hashes.json'))return prepareInterrupted(ref,origin,signal,view)
   check(s.usage.remaining===null||s.usage.remaining>0,'Task budget exhausted. New authorization required.')
   check(['BLOCKED','FORMAL_FAILED'].includes(s.status)&&s.proof&&s.ticket&&s.digest&&!s.reviewed&&
@@ -571,7 +593,7 @@ export async function prepare(ref,origin,signal){
   const {edits,patch}=planEdits(src,a,test,read(inside(s.dir,'candidate.patch')),r.edits)
   const digest=hash(patch)
   if(digest===s.digest)check(['code-approval','ptc','review-budget'].includes(s.phase),'Failed patch requires a revised candidate')
-  const context=contextualMaterial(a.project,a.context,!!c.routing).material
+  const context=contextualMaterial(projectScope(a.project),a.context,!!c.routing).material
   const estimatedReserve=Math.ceil((patch.length+context.length+c.goal.length)/3)+2400
   check(s.usage.total+estimatedReserve<=accountCap,'Not enough remaining budget for review')
   const policy=budgetPolicy(a,origin,c.policy,{development:c.native})
@@ -604,10 +626,14 @@ function reconcilingPreview(ref,origin,reason){
 
 export async function resumeCommand(args,origin,signal,ops=standardOps,gate){
   let prepared
-  try{prepared=await prepare(args.ref,origin,signal)}
+  try{prepared=await prepare(args.ref,origin,signal,ops.gitDelivery)}
   catch(error){
     if(!args.seal&&error?.reconciliation)return reconcilingPreview(args.ref,origin,error.message)
     throw error
+  }
+  if(prepared.git){
+    const preview=await ops.gitDelivery.resume(prepared.git,args.seal,origin,signal)
+    return preview??statusText(prepared.git.state.run,origin)
   }
   const {a,patch,details:d,resume}=prepared
   if(!args.seal){

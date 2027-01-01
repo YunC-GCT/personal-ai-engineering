@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import './test-git.mjs'
+import {mixedRepo,assertDelivered,reencodeIndex} from './git-fixture.mjs'
+import {offlineGit} from './git-delivery.mjs'
 import fs from 'node:fs'
 import {fork} from 'node:child_process'
 import {createServer} from 'node:http'
@@ -8,7 +11,7 @@ import {join} from 'node:path'
 import {demo,fakePi,fakeReview,localEditsFor} from './fixture.mjs'
 import {deliver,judge,scanTests} from './delivery.mjs'
 import {retryPlan,transientFault} from './budget.mjs'
-import {validate,read,inside,rootFor,clean,hash,applyEdits,runtime,save} from './projects.mjs'
+import {validate,read,inside,rootFor,clean,hash,applyEdits,runtime,save,projectScope} from './projects.mjs'
 import * as local from './adapters.mjs'
 import {inspect,statusText,prepare,resumeCommand} from './recovery.mjs'
 
@@ -86,6 +89,165 @@ const mockOps=()=>({
       '\nRan 1 test in 0.1s\n'+(red?'FAILED (failures=1)':'OK')}
   }
 })
+for(const fault of ['branch','base','candidate','evidence','working','index','occupied','ticket','decline']){
+  test('git-delivery: invalid final approval cannot overwrite '+fault,async t=>{
+    const f=await mixedRepo()
+    t.after(()=>fs.rmSync(f.area,{recursive:true,force:true}))
+    const a=demo()
+    let decisions=0,changed
+    const before=await f.state()
+    const r=await run(a,async reason=>{
+      assert.deepEqual(await f.state(),before)
+      if(++decisions===1)return true
+      const {state:s}=inspect(a.slug,origin)
+      assert(reason.includes('diff --git a/scale.py b/scale.py')&&!reason.includes('my stage'))
+      switch(fault){
+        case 'branch': await f.cmd('branch','other');await f.cmd('symbolic-ref','HEAD','refs/heads/other');break
+        case 'base': await f.cmd('update-ref','HEAD',(await f.cmd('commit-tree',f.tree,'-p',f.base,'-m','user')).trim());break
+        case 'candidate': fs.appendFileSync(join(s.dir,'candidate.patch'),'changed');break
+        case 'evidence': fs.appendFileSync(join(s.dir,'green.log'),'changed');break
+        case 'working': f.put('scale.py',f.working.replace('return value','return 41'));break
+        case 'index': await f.cmd('update-index','--','scale.py');break
+        case 'occupied': f.put('tests/test_'+a.slug.replaceAll('-','_')+'.py','user test');break
+        case 'ticket': fs.appendFileSync(s.ticket,'maintainer edit');break
+      }
+      changed=await f.state()
+      return fault!=='decline'
+    },{...mockOps(),gitDelivery:offlineGit(f.root)})
+    assert.equal(decisions,2,r.detail)
+    assert.equal(r.status,'BLOCKED',r.detail)
+    assert.equal(r.delivered,false)
+    assert.equal(inspect(r.run,origin).state.delivered,false)
+    assert(!read(r.ticket).includes('Status: closed'))
+    assert(!fs.existsSync(join(r.dir,'delivery-attempt.json')))
+    assert.deepEqual(await f.state(),changed)
+    console.log('GIT INVALID',fault,r.run,r.status,'no new commit')
+  })
+}
+
+test('git-delivery: index re-encoding during final approval keeps staged intent',async t=>{
+  const f=await mixedRepo('mixed')
+  t.after(()=>fs.rmSync(f.area,{recursive:true,force:true}))
+  const a=demo(),before=await f.state()
+  let decisions=0
+  const r=await run(a,async reason=>{
+    if(++decisions===1)return true
+    await reencodeIndex(f)
+    return true
+  },{...mockOps(),gitDelivery:offlineGit(f.root)})
+  assert.equal(decisions,2,r.detail)
+  assert.equal(r.status,'DELIVERED',r.detail)
+  await assertDelivered(f,before,r)
+  console.log('GIT INDEX REENCODE approval',r.run,'staged entries unchanged, delivered')
+})
+
+test('git-delivery: index re-encoding before resume preview keeps staged intent',async t=>{
+  const f=await mixedRepo('LF')
+  t.after(()=>fs.rmSync(f.area,{recursive:true,force:true}))
+  const a=demo(),who={session:'crash-offline',tokens:0,simulation:true}
+  const before=await f.state(),signal=new AbortController().signal
+  await crashRun(a,'git-before-commit',f.root)
+  const {state:s}=inspect(a.slug,who)
+  const ref=s.run
+  assert.equal(s.status,'UNCONFIRMED')
+  await reencodeIndex(f)
+  const ops={gitDelivery:offlineGit(f.root)}
+  const resume=seal=>resumeCommand({ref,seal},who,signal,ops)
+  const preview=await resume()
+  assert.match(preview,/尚未提交/)
+  const seal=preview.split(' ').at(-1)
+  assert.match(await resume(seal),/DELIVERED/)
+  const done=inspect(ref,who)
+  assert.equal(done.state.proof,true)
+  await assertDelivered(f,before,done.result)
+  console.log('GIT INDEX REENCODE resume',ref,'staged entries unchanged, delivered')
+})
+
+test('git-delivery: only an isolated demo host can offer Git scope or delivery',async()=>{
+  assert.throws(()=>offlineGit(rootFor('demo')),/isolated demo/)
+  const a=demo()
+  await assert.rejects(deliver(a,async()=>true,new AbortController().signal,{...origin,simulation:false},
+    {gitDelivery:{scope:()=>assert.fail('Unauthorized Git access')}}),/isolated offline/)
+  await assert.rejects(run({...a,gitRoot:rootFor('demo')},async()=>true,mockOps()),/unsupported change/)
+})
+
+for(const fault of ['before-commit','after-ref','after-commit','before-ticket','unknown','staged-drift']){
+  test('git-delivery: restart '+fault+' reconciles the original ticket without a second commit',async t=>{
+    const f=await mixedRepo('mixed')
+    t.after(()=>fs.rmSync(f.area,{recursive:true,force:true}))
+    const a=demo(),who={session:'crash-offline',tokens:0,simulation:true}
+    const before=await f.state(),signal=new AbortController().signal
+    await crashRun(a,'git-'+(['unknown','staged-drift'].includes(fault)?'after-commit':fault),f.root)
+    const {state:s}=inspect(a.slug,who)
+    const ref=s.run
+    const ops={gitDelivery:offlineGit(f.root)}
+    const resume=(seal,session=who)=>resumeCommand({ref,seal},session,signal,ops)
+    assert.equal(s.status,'UNCONFIRMED')
+    assert.equal(s.delivered,false)
+    assert.match(read(s.ticket),/^Status: claimed$/m)
+    const committed=fault!=='before-commit'
+    if(fault==='after-commit')await reencodeIndex(f)
+    const stopped=await f.state()
+    if(!committed)assert.deepEqual(stopped,before)
+    else assert.notEqual(stopped.head,f.base)
+    if(fault==='staged-drift'){
+      await f.cmd('update-index','--','notes.txt')
+      const changed=await f.state()
+      assert.notEqual(changed.cached,stopped.cached)
+      await assert.rejects(resume(),/Unconfirmed staged contents/)
+      assert.deepEqual(await f.state(),changed)
+      assert.equal(inspect(ref,who).state.delivered,false)
+      assert.match(read(s.ticket),/^Status: claimed$/m)
+      console.log('GIT STAGED DRIFT',ref,'unverified, open')
+      return
+    }
+    if(fault==='unknown'){
+      // A different commit with the expected parent and tree is not our approved operation.
+      const tree=(await f.cmd('rev-parse','HEAD^{tree}')).trim()
+      await f.cmd('update-ref','HEAD',(await f.cmd('commit-tree',tree,'-p',f.base,'-m','unrelated')).trim())
+      const other=await f.state()
+      await assert.rejects(resume(),/unconfirmed|mismatch/i)
+      assert.deepEqual(await f.state(),other)
+      assert.equal(inspect(ref,who).state.delivered,false)
+      assert.match(read(s.ticket),/^Status: claimed$/m)
+      console.log('GIT UNKNOWN',ref,'unverified, open')
+      return
+    }
+    const preview=await resume()
+    assert.match(preview,committed?/仅补写原票/:/尚未提交/)
+    assert.deepEqual(await f.state(),stopped)
+    const seal=preview.split(' ').at(-1)
+    await assert.rejects(resume('0'.repeat(64)),/changed preview/)
+    if(['before-commit','before-ticket'].includes(fault)){
+      await assert.rejects(resume(seal,{...who,tokens:a.budget-s.usage.total}),/budget exhausted/i)
+      await assert.rejects(resume(seal,{...who,tokens:1}),/changed preview/i)
+      const limit=join(runtime,'workspace/limits/demo-'+a.slug+'.json')
+      save(limit,{session:who.session,until:Date.now()-1})
+      try{await assert.rejects(resume(seal),/Expired quota/)}
+      finally{fs.unlinkSync(limit)}
+      assert.deepEqual(await f.state(),stopped)
+      assert.match(read(s.ticket),/^Status: claimed$/m)
+    }
+    const raced=await Promise.allSettled([resume(seal),resume(seal)])
+    assert.equal(raced.filter(x=>x.status==='fulfilled').length,1,JSON.stringify(raced))
+    assert.match(raced.find(x=>x.status==='rejected').reason.message,/already claimed/i)
+    assert.match(raced.find(x=>x.status==='fulfilled').value,/DELIVERED/)
+    const done=inspect(ref,who),ticket=read(s.ticket)
+    assert.equal(done.state.proof,true)
+    assert.equal(done.state.delivered,true)
+    assert.equal(done.state.attempt,0)
+    assert.deepEqual(done.dispatches.map(x=>x.e.step),['pi-dispatched','ptc-dispatched'])
+    const final=await f.state()
+    if(committed)assert.deepEqual(final,stopped)
+    assert.match(await resume(seal),/DELIVERED/)
+    assert.match(await resume(),/DELIVERED/)
+    assert.deepEqual(await f.state(),final)
+    assert.equal(read(s.ticket),ticket)
+    await assertDelivered(f,before,done.result)
+    console.log('GIT RECOVERY',fault,ref,final.head,'1 commit, 1 ticket, repeated confirmations unchanged')
+  })
+}
+
 test('evidence index prints only the latest verified manifest and never falls back to an older attempt',async t=>{
   const cli=(...ids)=>local.exec(process.execPath,['evidence.mjs',...ids])
   const root=await run({...demo(),intent:'discuss'},async()=>assert.fail('unexpected approval'),{})
@@ -292,7 +454,7 @@ test('native tool approval is single-use and outbound material cannot contain se
   const {attach}=await import('./host.mjs')
   const child=Object.assign(new EventEmitter(),{connected:true,send(m){child.emit('reply',m)}})
   const replies=[],sent=[]
-  attach(child, (a,gate,signal,o)=>deliver(a,gate,signal,o,{...mockOps(),implement:async p=>{sent.push(p);return fakePi(p)}}))
+  attach(child,{run:(a,gate,signal,o)=>deliver(a,gate,signal,o,{...mockOps(),implement:async p=>{sent.push(p);return fakePi(p)}})})
   const invoke=async (tool,args,choose)=>{
     const id=randomUUID()
     let message={kind:'tool',id,tool,args,origin}
@@ -1492,7 +1654,7 @@ async function developDemo(driver,options={}){
   const {develop}=await import('./development.mjs')
   const request=demo()
   const code=fs.mkdtempSync(join(runtime,'temp','dev-'))
-  const {manifest}=await local.snapshot('demo',code)
+  const {manifest}=await local.snapshot(projectScope('demo'),code)
   const test=validate(request)
   return develop({request,code,manifest,...options},tools=>driver(tools,test))
 }
@@ -2017,8 +2179,8 @@ async function commandResume(f,allow){
   const child=fork(new URL('./test-crash.mjs',import.meta.url),[f.a.slug,'command',String(allow)],
     {windowsHide:true,stdio:['ignore','ignore','inherit','ipc']})
   return new Promise((resolve,reject)=>{
-    attach(child,deliver,()=>{},(args,who,signal,_,gate)=>
-      resumeCommand(args,{...who,simulation:true},signal,f.ops,gate))
+    attach(child,{resume:(args,who,signal,_,gate)=>
+      resumeCommand(args,{...who,simulation:true},signal,f.ops,gate)})
     child.on('error',reject)
     child.on('message',message=>{if(message.commandResult)resolve(message.commandResult)})
     child.once('close',code=>reject(Error('Resume command exited without a result: '+code)))

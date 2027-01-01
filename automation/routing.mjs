@@ -48,8 +48,8 @@ export function planMaterial(items) {
 }
 
 // New routed tickets trim redundant excerpts; legacy resumes preserve the approved bytes.
-export function contextualMaterial(project,context,planned=true) {
-  const items=context.map(item=>({item,raw:excerpt(project,item)}))
+export function contextualMaterial(workspace,context,planned=true) {
+  const items=context.map(item=>({item,raw:excerpt(workspace,item)}))
   const result=planMaterial(items)
   return {material:planned?result.material:items.map(x=>x.raw).join('\n\n'),planned:result,trimmed:result.trimmed}
 }
