@@ -58,7 +58,7 @@ export function routeText(route) {
   if(!route)return ''
   const accounts=route.accounts.map(x=>x.role+'='+x.account+(x.authorized?'':'（未获批）')).join(', ')||'无'
   const trimmed=route.trimmed.map(x=>x.item+(x.reason?'（'+x.reason+'）':'')).join('; ')||'无'
-  const reserved=route.reservations?`预留 Pi ${route.reservations.pi} · PTC 储备 ${route.reservations.ptcReserve}`:''
+  const reserved=route.reservations?`开工计划预留 Pi ${route.reservations.pi} · PTC 储备 ${route.reservations.ptcReserve}`:''
   return route.level+' · '+route.reason+' · 路径 '+route.path+' · 账户 '+accounts+' · 削减 '+trimmed+
     (reserved?' · '+reserved:'')+(route.blocked?' · 阻止 '+route.blocked:'')
 }
@@ -93,9 +93,10 @@ export function planRoute({a,classification,policy,budgetPlan,piInput,piInputDig
       reason:authorized?why:'未获批账户,禁止调用'})
     if(!authorized){route.blocked='账户未获批: '+role+'='+account;route.status='blocked'}
   }
+  route.reservations.pi=skipPi?0:budgetPlan.pi
   if(!skipPi)addAccount('pi',true,
     level==='L1'?'L1 小调整按需使用已批准 Pi':'Pi 在隔离副本实施',
-    budgetPlan?.pi??0)
+    route.reservations.pi)
   else{
     const blocked=policy?.pi&&(policy.pi.steps===0||policy.pi.account!==approvedAccounts.pi)
     route.trimmed.push({kind:'call',item:'Pi 调用',

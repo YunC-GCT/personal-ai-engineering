@@ -8,6 +8,14 @@ export const demo = () => ({
   files:['scale.py'],context:['scale.py','tests/test_scale.py'],regression:['tests.test_scale'],budget:30000
 })
 
+export const localEditsFor=a=>{
+  const file='tests/test_'+a.slug.replaceAll('-','_')+'.py'
+  return [
+    {path:'scale.py',before:'return value if not factor else value * factor',after:'return value * factor'},
+    {path:file,before:'',after:'import unittest\nfrom scale import scale\n\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'}
+  ]
+}
+
 export const fakeReview=async input=>{
   const material=JSON.parse(input.split('\n').at(-1))
   assert.equal(hash(material.patch),material.patch_sha256)

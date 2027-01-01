@@ -4,7 +4,7 @@ import {request} from 'node:http'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import fs from 'node:fs'
-import {here, runtime, compose, check, clean, read, rootFor, sourceAllowed, demoFiles, inside, hash, save} from './projects.mjs'
+import {here, runtime, compose, check, clean, read, rootFor, sourceAllowed, demoFiles, inside, hash, save, analysisEndpoint} from './projects.mjs'
 
 const docker='C:/Program Files/Docker/Docker/resources/bin/docker.exe'
 const git='D:/Git/cmd/git.exe'
@@ -127,7 +127,7 @@ export async function checkLocal(signal,verificationOnly=false) {
     const r=await engine(['image','inspect','--format','{{.Id}} {{.Os}}',id],{signal})
     check(r.code===0 && r.out.trim()===id+' linux','Missing approved Linux image')
   }
-  if(verificationOnly)return {imageTest,compose:testPolicy,reusedPi:true}
+  if(verificationOnly)return {imageTest,compose:testPolicy}
   const cfg=JSON.parse(read(join(piState,'settings.json')))
   check(cfg.retry?.enabled===false && cfg.retry?.maxRetries===0 && cfg.retry?.provider?.maxRetries===0,'Pi retry policy changed')
   const checkArgs=['run','--rm','--network','none','--user','node','--pull','never','--read-only','--security-opt','no-new-privileges','--cap-drop','ALL',
@@ -204,7 +204,7 @@ export async function checkImports(manifest,prior,out,signal,excerpt){
 // The approved local endpoint accepts data only. No credentials, redirects, tools or HTTP retries.
 export function analyze(port,body,signal){
   return new Promise((resolve,reject)=>{
-    const req=request({hostname:'127.0.0.1',port,path:'/analyze',method:'POST',signal,agent:false,
+    const req=request(analysisEndpoint(port),{method:'POST',signal,agent:false,
       headers:{'content-type':'application/json'}},res=>{
       let text=''
       res.setEncoding('utf8')

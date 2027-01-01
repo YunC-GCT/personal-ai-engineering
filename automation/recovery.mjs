@@ -1,8 +1,9 @@
 // Session-scoped views over existing evidence. Only the interactive DSH command can approve a revision.
 import fs from 'node:fs'
 import {join} from 'node:path'
-import {app,runtime,inside,check,read,hash,clean,snapshotDigest,basisDigest,compose,validate,applyEdits,excerpt,rootFor} from './projects.mjs'
+import {app,runtime,inside,check,read,hash,clean,snapshotDigest,basisDigest,compose,validate,applyEdits,excerpt,rootFor,analysisEndpoint} from './projects.mjs'
 import {deliver,ticketLocation,scanTests,judge} from './delivery.mjs'
+import {matchesApproval} from './final-approval.mjs'
 import {standardOps} from './ops.mjs'
 import {budgetPolicy,admit,settlementIssue} from './budget.mjs'
 import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
@@ -96,11 +97,9 @@ function proofIssue(dir,basis){
       if(r.status==='DELIVERY_REQUESTED'){
         required.push('delivery-request.json','delivery-claim.json','delivery.json')
         const dreq=get(dir,'delivery-request.json'),dclaim=get(dir,'delivery-claim.json'),dres=get(dir,'delivery.json')
-        const {seal,...core}=dreq
+        const {seal}=dreq
         file='delivery-request.json'
-        if(!seal||hash(JSON.stringify(core))!==seal||dreq.candidate?.digest!==v.digest||
-          dreq.repository?.base!==c.base||dreq.evidence?.verification!==map['verification.json']||
-          dreq.evidence?.review!==map['review.json'])return file
+        if(!matchesApproval(dreq,{digest:v.digest,base:c.base,verification:map['verification.json'],review:map['review.json']}))return file
         file='delivery-claim.json'
         if(dclaim.seal!==seal||dclaim.requestDigest!==map['delivery-request.json'])return file
         file='delivery.json'
@@ -260,7 +259,8 @@ export function inspect(ref,origin,active=false) {
   return {state,c,result,path,all,latest,expired,dispatches,reviews,currentReview}
 }
 export function statusText(ref,origin,active=false){
-  const {state:s}=inspect(ref,origin,active),u=s.usage
+  const {state:s,dispatches}=inspect(ref,origin,active),u=s.usage
+  const firstPi=dispatches.find(x=>x.e.step==='pi-dispatched')?.e.reservation
   const rows=[s.project+' / '+s.slug+' · '+s.run+' · 续验 '+s.attempt,
     (active&&s.status==='UNCONFIRMED'?'运行中':s.status)+' / '+s.phase+(s.detail?' · '+s.detail:''),
     ...(s.native||s.formalReworks?['开发自测 '+s.selfTestRounds+' 轮 · 正式返工 '+s.formalReworks+' 次'+
@@ -273,8 +273,9 @@ export function statusText(ref,origin,active=false){
       s.returned.length&&!s.reviewed?'待复验':s.decision?.verdict??'未获批准')+
       (s.decision?` · 范围 ${s.decision.coverage} · 局限 ${s.decision.limitations}`:'')+' · 同系列模型可能有共同盲点']:[]),
     ...(s.analysis?['Codex 分析 · '+(s.analysis.reason??(s.analysis.scope==='exception'?'仅请求例外审批':
-      s.analysis.scope==='current'?'已记录建议，修订仍由 Pi 执行':s.kind==='待对账'?'待对账，不重发':'已派发，不重发'))]:[]),
-    ...(s.route?['风险选路 '+routeText(s.route)]:[]),
+      s.analysis.scope==='current'?'已记录建议，修订仍由 Pi 执行':s.kind==='待对账'?'待对账，不重发':'已派发，不重发'))+
+      (s.analysis.destination?' · '+s.analysis.destination:'')]:[]),
+    ...(s.route?['风险选路 '+routeText(s.route)+(firstPi!==undefined?' · Pi 首次派发预留 '+firstPi:'')]:[]),
     ...usageRows(u),
     ...(s.delivery?[`交付 替身已记录请求（stub，未写仓、未合并、未交付）· ${s.delivery.seal}`]:[]),
     s.ticket?'工单 '+s.ticket:'无已记录工单', '证据 '+s.dir,
@@ -368,7 +369,7 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
   const source=inside(revisionRoot,basename+'.json')
   const r=fs.existsSync(source)?JSON.parse(safeFile(source).toString('utf8')):{}
   check(r&&typeof r==='object'&&!Array.isArray(r)&&
-    Object.keys(r).every(k=>['parent','note','edits','review','context','additionalFiles','acceptance'].includes(k)),'Invalid revision')
+    Object.keys(r).every(k=>['parent','note','edits','review','context','additionalFiles','acceptance','codexPort'].includes(k)),'Invalid revision')
   if(r.note!==undefined){check(typeof r.note==='string'&&r.note.length<=800,'Invalid revision note');clean(r.note)}
   const acc=r.acceptance,acceptance=acceptanceValues(c,acc)
   if(c.policy?.rework)check(!r.context&&!r.additionalFiles&&!acc,'Formal rework scope is fixed')
@@ -487,7 +488,15 @@ async function prepareInterrupted(ref,origin,signal,{state:s,c,result,path,lates
   }
   if(next==='ptc')
     admit({usage:()=>usage,policy},'ptc',{input:Math.ceil((patch.length+context.length+c.contract.length)/3),output:policy.ptc.estimateOutput})
-  const binding={policy,spent:usage.total,session:origin.session,run:s.run,attempt,parent,digest,next,
+  // An endpoint proposal is scoped to this attempt, never a replacement for the approved policy.
+  const {codexPort}=r
+  if(codexPort!==undefined){
+    check(c.approvalMode==='two-fixed'&&policy.codex&&!analyses.length&&
+      (next==='verification'||next==='rework')&&latest.digest&&r.parent===latest.digest&&codexPort!==policy.codex.port,
+      'Destination change not authorized for this attempt')
+    analysisEndpoint(codexPort)
+  }
+  const binding={policy,spent:usage.total,session:origin.session,run:s.run,attempt,parent,digest,next,codexPort,
     piInput:repair?hash(piInput):undefined,decision:reviewText?hash(reviewText):undefined,
     confirmed:records.at(-1).at(-1)?.step??'start',basis:basisDigest(dir),
     proofs:path.map(d=>has(d,'hashes.json')?hash(read(inside(d,'hashes.json'))):null),
@@ -546,6 +555,7 @@ export async function prepare(ref,origin,signal){
   const source=inside(revisionRoot,basename+'.json')
   const r=fs.existsSync(source)?JSON.parse(safeFile(source).toString('utf8')):{parent:s.digest,edits:[],note:'原差异，重新确认'}
   check(r.parent===s.digest&&typeof r.note==='string'&&r.note.length<=800,'Revision has a different parent')
+  check(r.codexPort===undefined,'Destination change not authorized for this attempt')
   const acc=r.acceptance,acceptance=acceptanceValues(c,acc)
   if(c.policy?.rework)check(!r.context&&!r.additionalFiles&&!r.edits?.length&&!acc,'Rework scope and candidate are fixed')
   clean(r.note)
@@ -620,6 +630,8 @@ export async function resumeCommand(args,origin,signal,ops=standardOps,gate){
         '实施范围 '+a.files.join(', ')+' 和 '+a.slug+' 新测。',
         '验收条件 '+JSON.stringify(d.acceptance),
         '外发本票契约、差异、测试摘要和片段 '+d.context.join(', '),
+        ...(d.codexPort===undefined?[]:['本次拟变更 Codex 外发目的地 '+analysisEndpoint(d.policy.codex.port)+
+          ' → '+analysisEndpoint(d.codexPort)+'，实际发送前须单独批准。']),
         '本次续验预算 '+JSON.stringify(d.policy),
         '若同意，亲自发送下一行。未发送即不执行。',
         '/paes-resume '+d.run+' approve '+d.seal].join('\n')

@@ -5,7 +5,7 @@ import {fork} from 'node:child_process'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import {join} from 'node:path'
-import {demo,fakePi,fakeReview} from './fixture.mjs'
+import {demo,fakePi,fakeReview,localEditsFor} from './fixture.mjs'
 import {deliver,judge,scanTests} from './delivery.mjs'
 import {retryPlan,transientFault} from './budget.mjs'
 import {validate,read,inside,rootFor,clean,hash,applyEdits,runtime,save} from './projects.mjs'
@@ -257,7 +257,7 @@ test('contract blocks changes to authority at dispatch and accepts a separate na
   const sent=[]
   const ops={...mockOps(),implement:async p=>{sent.push(p);return fakePi(p)}}
   const a={...demo(),context:['scale.py','offset.py']}
-  for(const [k,v] of Object.entries({approved:true,dependencies:['new-lib'],account:'other',destination:'elsewhere',acceptance:'skip'})){
+  for(const [k,v] of Object.entries({approved:true,dependencies:['new-lib'],account:'other',destination:'elsewhere',codexPort:18081,acceptance:'skip'})){
     await assert.rejects(run({...a,[k]:v},async()=>true,ops),new RegExp(k))
   }
   for(const [key,value] of Object.entries({budget:40000,project:'sit',slug:'changed',files:['offset.py'],regression:['tests.test_other']})){
@@ -679,14 +679,6 @@ function withLimits(a,limits){
   return a
 }
 
-const localEditsFor=a=>{
-  const file='tests/test_'+a.slug.replaceAll('-','_')+'.py'
-  return [
-    {path:'scale.py',before:'return value if not factor else value * factor',after:'return value * factor'},
-    {path:file,before:'',after:'import unittest\nfrom scale import scale\n\nclass Zero(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(scale(7, 0), 0)\n'}
-  ]
-}
-
 test('routing-gate: L0-L4 select visible routes, reasons, accounts and minimal role inputs',async()=>{
   // L0 local query/discussion: no ticket, no model call and no gate.
   const zero={...demo(),intent:'discuss'}
@@ -748,14 +740,21 @@ test('routing-gate: L0-L4 select visible routes, reasons, accounts and minimal r
   // L3 multi-file contract change mandates PTC; the review input carries diff and evidence.
   const a3={...demo(),risk:'L3',files:['scale.py','offset.py'],context:['scale.py','offset.py','tests/test_scale.py']}
   let review3=0
-  const r3=await run(a3,async()=>true,{...mockOps(),review:async packet=>{review3++;return fakeReview(packet)}})
+  const prompts3=[]
+  const r3=await run(a3,async reason=>{prompts3.push(reason);return true},
+    {...mockOps(),review:async packet=>{review3++;return fakeReview(packet)}})
   assert.equal(r3.status,'WAIT_FINAL_APPROVAL',r3.detail)
   assert.equal(r3.routing.level,'L3')
   assert.equal(r3.routing.ptcMandatory,true)
   assert.equal(r3.routing.required.ptc,true)
   assert.match(r3.routing.reason,/跨模块.*强制独立 PTC/)
   assert.equal(review3,1)
-  assert.match(statusText(r3.run,origin),/预留 Pi \d+ · PTC 储备 6000/)
+  const reserved=inspect(r3.run,origin).all.find(e=>e.step==='pi-dispatched').reservation
+  assert(reserved>0)
+  assert.equal(r3.routing.accounts.find(x=>x.role==='pi').reservation,reserved)
+  assert.equal(r3.routing.reservations.pi,reserved)
+  for(const text of [prompts3[0],statusText(r3.run,origin)])
+    assert(text.includes(`预留 Pi ${reserved} · PTC 储备 6000`))
 
   // L4 waits for separate assessment and authorization; no ticket or model call.
   let l4Gate=0,l4Calls=0
@@ -771,8 +770,16 @@ test('routing-gate: L0-L4 select visible routes, reasons, accounts and minimal r
   assert.equal(l4state.proof,true)
   assert.match(statusText(l4.run,origin),/风险选路 L4 .*等待专项评估与授权/)
   assert.match(statusText(l4.run,origin),/未立票、未派发/)
+  const discussed=await run({...demo(),intent:'discuss',risk:'L4'},async()=>assert.fail('unexpected approval'),{})
+  assert.equal(discussed.status,'WAIT_AUTHORIZATION')
+  assert.equal(discussed.routing.level,'L4')
+  assert.equal(discussed.ticket,undefined)
+  const view=inspect(discussed.run,origin)
+  assert.equal(view.state.kind,'等待授权')
+  assert.equal(view.dispatches.length,0)
+  assert(!view.all.some(e=>['waiting-approval','decision','ticket'].includes(e.step)))
+  assert.match(statusText(discussed.run,origin),/WAIT_AUTHORIZATION[\s\S]*未立票、未派发/)
   const {classifyRisk,planRoute}=await import('./routing.mjs')
-  assert.equal(classifyRisk({...demo(),intent:'discuss',risk:'L4'}).level,'L4')
   const routePolicy={reserve:6000,pi:{account:'openai-codex',estimateOutput:3000},
     ptc:{account:'deepseek-account',estimateOutput:1200},codex:{account:'openai-codex',estimateOutput:500}}
   const routeTask={...demo(),files:['scale.py'],risk:'L2'}
@@ -784,7 +791,7 @@ test('routing-gate: L0-L4 select visible routes, reasons, accounts and minimal r
   assert.equal(tightRoute.optional.code,'budget')
   assert(tightRoute.trimmed.some(x=>x.item==='Codex 分析'&&x.reason.includes('预算趋紧')))
   assert.deepEqual(normalRoute.required,tightRoute.required)
-  console.log('ROUTE levels',l0.run,l1.run,r2.run,r3.run,l4.run)
+  console.log('ROUTE levels',l0.run,l1.run,r2.run,r3.run,l4.run,discussed.run,'Pi reservation',reserved)
 })
 
 test('routing-gate: upstream markers are excluded, redundant excerpts trimmed, and tight budget drops only optional materials',async()=>{
@@ -921,6 +928,8 @@ test('approval-gate: normal change has only opening and final approvals, with on
   assert.equal(deliveries.length,1)
   const req=deliveries[0],{seal,...core}=req
   assert.equal(hash(JSON.stringify(core)),seal)
+  assert(reasons[1].includes('确认摘要 '+seal))
+  assert(reasons[1].includes(req.candidate.patch))
   assert.equal(req.candidate.digest,r.digest)
   assert.equal(req.candidate.patch,read(join(r.dir,'candidate.patch')))
   assert.equal(req.repository.branch,'fixture-branch')
@@ -1172,7 +1181,7 @@ test('approval-gate: outbound, cost and acceptance changes each request a separa
     const b=blockedFixed()
     const first=await run(b.a,async()=>true,b.ops)
     assert.equal(first.status,'BLOCKED')
-    writeRevision(first.run,{parent:first.digest,note:'destination exception',
+    writeRevision(first.run,{parent:first.digest,note:'context exception',
       edits:[revisionEdit(b)],context:['scale.py:1-3','tests/test_scale.py']})
     b.clearRed()
     const before=b.counts(),reasons=[]
@@ -1181,10 +1190,11 @@ test('approval-gate: outbound, cost and acceptance changes each request a separa
     const text=await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,b.ops,
       async reason=>{reasons.push(reason);return approve})
     const done=inspect(first.run,origin)
-    assert.match(reasons[0],/例外审批（变更外发目的地）/)
+    assert.match(reasons[0],/例外审批（变更外发材料）/)
+    assert(!reasons.some(reason=>reason.includes('变更外发目的地')))
     if(!approve){
       assert.equal(done.state.status,'BLOCKED')
-      assert.match(done.state.detail,/outbound destination change/)
+      assert.match(done.state.detail,/outbound material change/)
       assert.equal(b.deliveries.length,0)
       assert.deepEqual(b.counts(),before)
     }else{
@@ -1194,9 +1204,9 @@ test('approval-gate: outbound, cost and acceptance changes each request a separa
       assert.equal(b.deliveries.length,1)
       assert(b.counts().verifyCalls>before.verifyCalls)
       assert.equal(b.counts().reviewCalls,before.reviewCalls+1)
-      assert.equal(done.all.filter(e=>e.step==='exception-granted'&&e.category==='destination').length,1)
+      assert.equal(done.all.filter(e=>e.step==='exception-granted'&&e.category==='context').length,1)
     }
-    console.log('APPROVAL destination',approve?'approved':'denied',first.run)
+    console.log('APPROVAL context',approve?'approved':'denied',first.run)
   }
   for(const approve of [true,false]){
     const b=blockedFixed({})
@@ -1380,6 +1390,7 @@ test('approval-gate: legacy ticket resume keeps old calls, cost, scope and appro
   const preview=await resumeCommand({ref:first.run},origin,signal,
     {...mockOps(),implement:()=>assert.fail('Pi'),review:()=>assert.fail('PTC'),verify:()=>assert.fail('verify')})
   assert(!preview.includes('风险选路'))
+  assert.equal(inspect(first.run,origin).all.filter(e=>e.step==='ptc-dispatched').length,0)
   const doneText=await resumeCommand({ref:first.run,seal:preview.split(' ').at(-1)},origin,signal,ops)
   assert.match(doneText,/WAIT_FINAL_APPROVAL/)
   const done=inspect(first.run,origin)
@@ -1389,6 +1400,7 @@ test('approval-gate: legacy ticket resume keeps old calls, cost, scope and appro
   assert.equal(done.state.usage.pi,123)
   assert.equal(done.state.usage.ptc,234)
   assert.equal(done.state.usage.total,357)
+  assert.deepEqual(done.all.filter(e=>['red','green','regression','probe'].includes(e.step)).map(e=>e.exit),[1,0,0,0])
   assert.equal(deliveries.length,0)
   assert(!fs.existsSync(join(done.state.dir,'delivery-request.json')))
   assert.equal(done.all.filter(e=>e.step==='ticket').length,1)
@@ -1559,7 +1571,7 @@ function reworkFixture(t,{max=2,stalled=2,until=Date.now()+90000,fault,budget=30
   return {start,ops,a,approvals,sent,verified,id,assertion,who}
 }
 
-async function analysisFixture(t,scenario,options={}){
+async function analysisListener(t,scenario){
   const received=[]
   const server=createServer(async(req,res)=>{
     const chunks=[]
@@ -1575,8 +1587,13 @@ async function analysisFixture(t,scenario,options={}){
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>{server.closeAllConnections();server.close()})
+  return {port:server.address().port,received}
+}
+
+async function analysisFixture(t,scenario,options={}){
+  const {port,received}=await analysisListener(t,scenario)
   const {limits={},...settings}=options
-  const codex=scenario==='unauthorized'?undefined:{port:server.address().port,ms:scenario==='timeout'?300:3000,
+  const codex=scenario==='unauthorized'?undefined:{port,ms:scenario==='timeout'?300:3000,
     account:scenario==='account'?'unavailable':'openai-codex'}
   const f=reworkFixture(t,{passesAfter:2,...settings,limits:{...limits,codex}})
   return {...f,received}
@@ -1644,12 +1661,88 @@ for(const scenario of ['scope','failure','tool','timeout'])
     console.log('ANALYSIS',scenario,ref,s.status,s.usage.total,f.received.length)
   })
 
+test('approval-gate: a sealed destination change sends only the approved analysis to the new listener',inDocker,async t=>{
+  const original=await analysisListener(t),replacement=await analysisListener(t)
+  const from=`http://127.0.0.1:${original.port}/analyze`,to=`http://127.0.0.1:${replacement.port}/analyze`
+  const signal=new AbortController().signal
+  for(const outcome of ['allowed-once','rejected','expired']){
+    const f=reworkFixture(t,{mode:'two-fixed',fault:'interrupt',passesAfter:2,limits:{codex:{port:original.port}}})
+    f.ops.deliver=local.deliveryStub
+    await assert.rejects(f.start(),/Stopped in B/)
+    const {state:{run:ref,attempt,candidate}}=inspect(f.a.slug,origin)
+    const file=join(runtime,'workspace/revisions',ref+'-'+(attempt+1)+'.json')
+    fs.mkdirSync(join(runtime,'workspace/revisions'),{recursive:true})
+    const revision={parent:candidate,note:'Move the authorized local analysis',codexPort:replacement.port}
+    save(file,revision)
+    t.after(()=>fs.unlinkSync(file))
+    const before=replacement.received.length
+    const preview=await resumeCommand({ref},origin,signal,f.ops)
+    assert(preview.includes(from)&&preview.includes(to))
+    const seal=preview.split(' ').at(-1)
+    if(outcome==='allowed-once'){
+      for(const port of [80,65536,'http://example.invalid']){
+        fs.writeFileSync(file,JSON.stringify({...revision,codexPort:port}))
+        await assert.rejects(resumeCommand({ref},origin,signal,f.ops),/Invalid analysis port/)
+      }
+      fs.writeFileSync(file,JSON.stringify({...revision,codexPort:undefined}))
+      await assert.rejects(resumeCommand({ref,seal},origin,signal,f.ops),/changed preview/)
+      fs.writeFileSync(file,JSON.stringify(revision))
+    }
+    const questions=[]
+    const gate=async reason=>{
+      if(reason.includes('最终交付审批'))return true
+      questions.push(reason)
+      assert.equal(original.received.length,0)
+      assert.equal(replacement.received.length,before)
+      gate.outcome=outcome
+      return outcome==='allowed-once'
+    }
+    await resumeCommand({ref,seal},origin,signal,f.ops,gate)
+    assert.equal(questions.length,1)
+    for(const label of ['例外审批（变更外发目的地）',ref,from,to,candidate])assert(questions[0].includes(label),label)
+    const {state:s,all,c}=inspect(ref,origin)
+    assert.equal(c.policy.codex.port,original.port)
+    assert.equal(original.received.length,0)
+    const grants=all.filter(e=>e.step==='exception-granted'&&e.category==='destination')
+    const sent=all.filter(e=>e.step==='codex-dispatched')
+    if(outcome==='allowed-once'){
+      assert.equal(s.status,'DELIVERY_REQUESTED',s.detail)
+      assert.deepEqual([grants.length,sent.length,replacement.received.length-before],[1,1,1])
+      assert.equal(sent[0].destination,to)
+      const packet=replacement.received.at(-1)
+      assert.equal(packet.url,'/analyze')
+      assert.equal(packet.auth,undefined)
+      assert.deepEqual(Object.keys(packet.body).sort(),['code','contract','failure'])
+      assert.equal(sent[0].input,hash(JSON.stringify(packet.body)))
+      assert(questions[0].includes(sent[0].input))
+      assert.equal(s.usage.codex,87)
+      assert(statusText(ref,origin).includes(to))
+    }else{
+      assert.equal(s.status,'BLOCKED',s.detail)
+      assert.match(s.detail,outcome==='expired'?/expired/:/declined/)
+      assert.deepEqual([grants.length,sent.length,replacement.received.length-before],[0,0,0])
+      assert.equal(s.usage.codex,0)
+      assert.equal(s.ptcSent,false)
+      assert.equal(f.sent.length,2)
+    }
+    await assert.rejects(resumeCommand({ref,seal},origin,signal,f.ops,gate))
+    assert.equal(replacement.received.length,before+sent.length)
+    console.log('APPROVAL destination',outcome,ref,s.status,'old/new',original.received.length,sent.length)
+  }
+})
+
 test('analysis-gate: a new Pi estimate is reserved before considering analysis after restart',inDocker,async t=>{
   const f=await analysisFixture(t,'quota',{fault:'interrupt',budget:15000})
   await assert.rejects(f.start(),/Stopped in B/)
   const file=join(runtime,'workspace/limits/demo-'+f.a.slug+'.json')
   fs.writeFileSync(file,JSON.stringify({...JSON.parse(read(file)),pi:{estimateOutput:7000}}))
   const ref=f.a.slug,signal=new AbortController().signal
+  const {state:s}=inspect(ref,origin)
+  const revision=join(runtime,'workspace/revisions',s.run+'-'+(s.attempt+1)+'.json')
+  fs.mkdirSync(join(runtime,'workspace/revisions'),{recursive:true})
+  save(revision,{parent:s.candidate,codexPort:18081})
+  try{await assert.rejects(resumeCommand({ref},origin,signal,f.ops),/Destination change not authorized/)}
+  finally{fs.unlinkSync(revision)}
   const preview=await resumeCommand({ref},origin,signal,f.ops)
   const status=await resumeCommand({ref,seal:preview.split(' ').at(-1)},origin,signal,f.ops)
   assert.match(status,/Codex 分析 · Task budget: need \d+ available 6000/)

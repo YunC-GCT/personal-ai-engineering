@@ -15,6 +15,10 @@ export const rootFor = key => {
 }
 export const hash = data => createHash('sha256').update(data).digest('hex')
 export function check(ok, reason) { if (!ok) throw Error(reason) }
+export function analysisEndpoint(port){
+  check(Number.isSafeInteger(port)&&port>=1024&&port<=65535,'Invalid analysis port')
+  return `http://127.0.0.1:${port}/analyze`
+}
 export const read = p => fs.readFileSync(p, 'utf8')
 export function save(p, value) {
   fs.writeFileSync(p, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', {flag:'wx'})

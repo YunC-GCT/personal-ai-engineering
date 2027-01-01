@@ -6,6 +6,7 @@ import {here,runtime,compose,rootFor,check,inside,hash,clean,read,save,validate,
 import {rulesFor,scanTests,targetFailures,verifiedArtifacts,formalFailure} from './acceptance.mjs'
 import {protectedTests,reworkProgress,reworkLimit,reworkInput} from './rework.mjs'
 import {analyzeFailure} from './analysis.mjs'
+import {finalApproval,matchesApproval} from './final-approval.mjs'
 import {classifyRisk,planRoute,contextualMaterial,routeText} from './routing.mjs'
 export {scanTests}
 import {develop} from './development.mjs'
@@ -44,11 +45,12 @@ function spec(a,test,base,run,version,native,policy) {
   return ['契约版本 '+version,a.title,a.goal,'项目 '+a.project+' / '+a.slug,'基线 '+base,
     '只读输入与外发范围 '+a.context.join(', ')+'。本地验收只读载入项目白名单快照。',
     '允许修改 '+a.files.join(', ')+'。只新增测试 '+test+'。原测试只读。',
-    'Pi 接收契约与所列片段 '+a.context.join(', ')+'。独立 PTC 接收相关片段、完整差异和测试摘要。',
+    (a.localEdits?'确定性本地编辑，不向 Pi 发送材料。':'Pi 接收契约与所列片段 '+a.context.join(', ')+'。')+
+      '独立 PTC 接收相关片段、完整差异和测试摘要。',
     '目标红灯 '+rulesFor(a).redTest+'，断言 '+rulesFor(a).redAssertion+'。',
     '必验产物（相对容器 /tmp） '+(a.requiredArtifacts?.join(', ')||'无')+'。',
     'Linux Docker 离线验收。红绿测试与既有回归 '+a.regression.join(', ')+'。不允许跳过必测项。',
-    'Pi 使用 openai-codex/gpt-6.2-sol，'+(native?'一次开发会话内按限额逐轮派发':'只派发一次')+
+    (a.localEdits?'不派发 Pi':'Pi 使用 openai-codex/gpt-6.2-sol，'+(native?'一次开发会话内按限额逐轮派发':'只派发一次'))+
       '；PTC 使用 deepseek-account/deepseek-flash，最多 '+policy.ptc.steps+' 次。软目标 '+a.budget+' Token，按量费用未定。仅对已知无副作用且未发出的启动失败按预算配置重试，其余不自动重发。',
     '非目标与保护项：禁止改写原仓源码、既有测试、审批与证据，禁止合并、推送、硬件或依赖安装。',
     '交付目标 '+a.project+' / '+a.slug+' 仅生成本地候选并等待最终批准。运行编号 '+run].join('\n')
@@ -183,7 +185,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     log('start',{origin,slug:a.slug,project:a.project,run,attempt:resume?.attempt??0})
     const classification=classifyRisk({...a,extendWrite})
     check(a.localEdits===undefined||classification.level==='L1','Local edits are only allowed for L1 small adjustments')
-    if(a.intent==='discuss'){
+    if(classification.level==='L0'){
       phase='discussion'
       recordRoute(planRoute({a,classification}))
       record('contract.json',{...a,origin,run,routing})
@@ -236,6 +238,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     for(const f of a.files)check(!baseline.manifest[f]||a.context.some(x=>x.split(':')[0]===f),'Include source for '+f)
     if(resume)check(hash(material)===resume.approval.contextHash,'Approved context changed')
     const skipPi=resume?.routing?.skipPi??classification.skipPi
+    if(skipPi)usage.pi=0
     if(skipPi&&!resume){
       check(Array.isArray(a.localEdits)&&a.localEdits.length>0,'L1 local edits missing')
       localPlan=applyEdits(code,a.files,test,a.localEdits)
@@ -260,9 +263,9 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       try{await ask('例外审批（'+label+'）：'+detail+'\n仅对当前票、当前尝试有效；拒绝或超时保持原权限不变。')}
       catch(error){
         if(signal?.aborted)throw error
-        throw Error(declined)
+        throw Error(gate.outcome==='expired'?'Exception approval expired. Original permissions unchanged.':declined)
       }
-      log('exception-granted',{category,attempt:resume?.attempt??0,digest:resume?.parent??null,detail:hash(detail)})
+      log('exception-granted',{category,attempt:resume?.attempt??0,digest:digest??resume?.parent??null,detail:hash(detail)})
     }
     if(policy.rework?.reviewProbe)fs.copyFileSync(join(here,'demo/early.py'),join(checks,'early.py'))
     const trusted=snapshotDigest(checks)
@@ -310,9 +313,9 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
           'Exception approval declined: directory expansion. Original permissions unchanged.')
       const originalContext=resume.approvedContext
       if(Array.isArray(originalContext)&&JSON.stringify(a.context)!==JSON.stringify(originalContext))
-        await requireException('destination','变更外发目的地',
+        await requireException('context','变更外发材料',
           '外发源码片段由 '+JSON.stringify(originalContext)+' 改为 '+JSON.stringify(a.context)+'。',
-          'Exception approval declined: outbound destination change. Original permissions unchanged.')
+          'Exception approval declined: outbound material change. Original permissions unchanged.')
       const originalPolicy=resume.approvedPolicy
       if(originalPolicy&&JSON.stringify(costView(policy))!==JSON.stringify(costView(originalPolicy)))
         await requireException('cost','增加费用或额度',
@@ -382,7 +385,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       log('ticket',{ticket,version,contractHash:proofs.get('contract.json')})
     }
     phase='preflight'
-    const env=await ops.checkLocal(signal,!!resume)
+    const env=await ops.checkLocal(signal,!!resume||skipPi)
     record('environment.json',env)
     const summary={}
     let regression
@@ -685,7 +688,15 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       }
       phase='codex'
       const decision=await analyzeFailure(ledger,paths.flatMap(events),
-        {report,code:excerptForAnalysis,failureHash:proofs.get('failure.json')},ops.analyze,record)
+        {report,code:excerptForAnalysis,failureHash:proofs.get('failure.json'),codexPort:resume?.approval.codexPort,
+          async approveDestination(from,to,input){
+            await requireException('destination','变更外发目的地',
+              `原票 ${run} / 续验 ${resume.attempt} · 候选 ${digest}\nCodex ${policy.codex.account}：${from} → ${to}`+
+              `\n仅发送本次目标断言、函数片段和失败证据，输入 SHA-256 ${input}。不改变账户、预算或次数。`,
+              'Exception approval declined: outbound destination change. Original permissions unchanged.')
+            await guard(greenDigest)
+            phase='codex'
+          }},ops.analyze,record)
       await guard(greenDigest)
       if(decision?.scope==='exception'){
         phase='exception-approval'
@@ -744,33 +755,14 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
     }
     check(repo&&typeof repo.root==='string'&&typeof repo.branch==='string','Repository binding unavailable')
     const finalUsage=ledger.usage()
-    const tree={version:1,run,ticket,approvalMode,
+    const {request:deliveryRequest,reason:finalReason}=finalApproval({run,ticket,approvalMode,
       repository:{project:a.project,root:repo.root,branch:repo.branch,base:baseline.base,snapshot:initial,head:repo.head??baseline.base},
       candidate:{digest,patch,files:[...out.keys()],test,protectedTests:protectedDigest},
       evidence:{verification:proofs.get('verification.json'),review:proofs.get('review.json'),verdict:review.verdict,
         coverage:review.coverage,limitations:review.limitations,summary,rules,greenDigest},
       usage:{root:finalUsage.root,pi:finalUsage.pi,ptc:finalUsage.ptc,codex:finalUsage.codex,known:finalUsage.known,
-        total:finalUsage.total,cap:a.budget,selfTestRounds,formalReworks},
-      operation:{type:'create-local-commit',project:a.project,branch:repo.branch,base:baseline.base,
-        files:[...out.keys()],push:false,write:false}}
-    const deliverySeal=hash(JSON.stringify(tree))
-    const deliveryRequest={...tree,seal:deliverySeal}
-    const finalReason=[
-      '最终交付审批：仅记录一份本地交付请求，不写业务仓库、不合并、不推送。',
-      '仓库 '+repo.root+' ('+a.project+')',
-      '分支 '+repo.branch,
-      '基线 '+baseline.base+' / 快照 '+initial,
-      '候选 SHA-256 '+digest,
-      '实际差异文件 '+[...out.keys()].join(', ')+'：',
-      patch,
-      '验证证据 verification.json SHA-256 '+proofs.get('verification.json'),
-      '评审证据 review.json SHA-256 '+proofs.get('review.json')+' · 结论 '+review.verdict+' · 覆盖 '+review.coverage+' · 局限 '+review.limitations,
-      '测试证据 '+JSON.stringify(summary),
-      '用量 累计 '+(finalUsage.total??'待对账')+' / '+a.budget+' Token · Pi '+finalUsage.pi+' · PTC '+finalUsage.ptc+
-        ' · Codex '+finalUsage.codex+' · 自测 '+selfTestRounds+' 轮 · 正式返工 '+formalReworks+' 次',
-      '本地操作 '+JSON.stringify(tree.operation),
-      '确认摘要 '+deliverySeal+'（拒绝、超时、旧摘要、基线/证据变化或重复确认均不交付）'
-    ].join('\n')
+        total:finalUsage.total,cap:a.budget,selfTestRounds,formalReworks}})
+    const deliverySeal=deliveryRequest.seal
     try{await ask(finalReason)}
     catch(error){
       if(signal?.aborted)throw error
@@ -791,8 +783,8 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       const after=await (ops.repoInfo??local.repoInfo)(a.project,signal)
       check(after&&after.root===repo.root&&after.branch===repo.branch&&
         (after.head??baseline.base)===(repo.head??baseline.base),'Repository or branch changed after approval')
-      check(proofs.get('verification.json')===tree.evidence.verification&&proofs.get('review.json')===tree.evidence.review,
-        'Evidence changed after approval')
+      check(matchesApproval(deliveryRequest,{digest,base:baseline.base,verification:proofs.get('verification.json'),
+        review:proofs.get('review.json')}),'Evidence changed after approval')
     }catch(error){
       if(signal?.aborted)throw error
       const message=String(error.message??'Unknown').slice(0,180)
@@ -840,6 +832,7 @@ export async function deliver(request,gate,signal,origin,ops=standardOps,resume=
       return finish('REVIEW_UNKNOWN','PTC result unknown. Reconcile the original request.',true)
     const msg=String(e.message??'Unknown error').slice(0,250)
     const safe=/^[a-zA-Z0-9 ,.:;_()/-]+$/.test(msg)?msg:'Stopped; verify local evidence'
-    return formalFailed&&(native||resume?.native)?finish('FORMAL_FAILED','Formal verification failed: '+(failure?.kind??'evidence')+'. '+safe):finish('BLOCKED',safe)
+    return formalFailed&&phase!=='exception-approval'&&(native||resume?.native)?
+      finish('FORMAL_FAILED','Formal verification failed: '+(failure?.kind??'evidence')+'. '+safe):finish('BLOCKED',safe)
   }
 }

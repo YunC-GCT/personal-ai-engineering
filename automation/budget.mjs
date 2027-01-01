@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import {check,inside,read,runtime} from './projects.mjs'
+import {analysisEndpoint,check,inside,read,runtime} from './projects.mjs'
 import {count,reviewReserve} from './usage.mjs'
 
 const accounts={pi:'openai-codex',ptc:'deepseek-account',codex:'openai-codex'}
@@ -58,7 +58,8 @@ export function budgetPolicy(a,origin,approved,{development=false}={}){
     const fields=['account','steps','ms','maxInput','maxOutput','estimateOutput','fee','pool','retry']
     if(role==='codex'){
       fields.push('port')
-      check(policy.rework&&count(stage.port)&&stage.port>=1024&&stage.port<=65535&&stage.steps===1&&
+      analysisEndpoint(stage.port)
+      check(policy.rework&&stage.steps===1&&
         !stage.retry&&stage.pool===policy.pi.pool,'Invalid Codex authorization or shared quota')
     }
     keys(stage,fields)

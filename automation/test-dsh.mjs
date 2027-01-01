@@ -18,8 +18,8 @@ const conf=join(runtime,'state/review/profiles/paes-ptc-once')
 const abs=here.replaceAll('\\','/')
 const upstreamMarkers=['UNRELATED_SKILL_MARKER_4d1','DUPLICATE_HISTORY_MARKER_9a2','OTHER_PROJECT_SAMPLE_7c3','sk-'+'z'.repeat(24)]
 async function exercise(request,gate,signal,origin,scenario,review,pi){
-  const agentDir=fs.mkdtempSync(join(work,'pi-provider-'))
-  const fixture=await offlinePi(agentDir,request,scenario,upstreamMarkers)
+  const localEdit=scenario==='local'
+  const fixture=localEdit?null:await offlinePi(fs.mkdtempSync(join(work,'pi-provider-')),request,scenario,upstreamMarkers)
   let formal=0,sessions=0,file
   const deliveries=[]
   const checkRemoved=async dir=>{
@@ -39,24 +39,30 @@ async function exercise(request,gate,signal,origin,scenario,review,pi){
         codex:analyze?{port:fixture.port}:undefined})
       file=path
     }
-    const result=await deliver(request,gate,signal,origin,{...local,checkLocal:s=>local.checkLocal(s,true),
+    const result=await deliver(request,gate,signal,origin,{...local,
+      checkLocal:(s,verificationOnly)=>{
+        if(localEdit)assert(verificationOnly,'Local edits must not probe Pi authentication')
+        return local.checkLocal(s,true)
+      },
       implement:()=>assert.fail('Legacy Pi worker used'),
       piSession:async options=>{
+        assert(fixture,'Local edits must not start a Pi session')
         const receipt=await runPiCli({...options,offline:fixture})
         sessions++
         return receipt
       },review,
       deliver:async request=>{deliveries.push(request);return local.deliveryStub(request)},
       verify:async(dir,args,active)=>{
-        if(formal++>0)await checkRemoved(dir)
+        if(formal++>0&&!localEdit)await checkRemoved(dir)
         return local.verify(dir,args,active)
       }})
-    console.log('DEMO',scenario,result.run,result.status,result.phase,result.detail,'provider calls',fixture.requests)
-    assert.equal(sessions,analyze?3:['rework','review'].includes(scenario)?2:1,'Each development pass must finish its own Pi CLI')
-    if(formal===1)await checkRemoved(result.dir)
-    return {result,requests:fixture.requests,feedback:fixture.feedback,formal,repair:fixture.repair,analysis:fixture.analysis,deliveries}
+    const requests=fixture?.requests??0
+    console.log('DEMO',scenario,result.run,result.status,result.phase,result.detail,'provider calls',requests)
+    assert.equal(sessions,localEdit?0:analyze?3:['rework','review'].includes(scenario)?2:1,'Unexpected Pi CLI count')
+    if(formal===1&&!localEdit)await checkRemoved(result.dir)
+    return {result,requests,feedback:fixture?.feedback,formal,repair:fixture?.repair,analysis:fixture?.analysis,deliveries}
   }finally{
-    await fixture.close()
+    await fixture?.close()
     if(file)fs.unlinkSync(file)
   }
 }
@@ -96,6 +102,12 @@ async function launch(mode,prompt,scenario){
         assert.equal(hash(read(join(s.dir,'verification.json'))),input.evidence_sha256)
         assert.equal(read(join(s.dir,'candidate.patch')),input.patch)
         assert(input.context.includes('def scale('))
+        if(scenario==='cross'){
+          assert(input.context.includes('def offset(value, delta)'))
+          assert(input.patch.includes('+++ b/offset.py'))
+          assert(input.patch.includes('+++ b/scale.py'))
+          assert(input.patch.includes('offset(7, 5, factor=0)'))
+        }
         assert.deepEqual(input.observations,JSON.parse(read(join(s.dir,'verification.json'))).summary)
         reviews.push(input.patch_sha256)
         return local.parseReview(await launch('ptc',packet,scenario))
@@ -204,20 +216,22 @@ console.log('Unbilled demo only',work)
   assert(root.out.includes('fixture-ok'))
   console.log('PASS independent DSH return, early failure probe, fresh Pi and bound second review',r.run,parent,r.digest)
 }
-for(const scenario of ['pass','rework']){
-  const rework=scenario==='rework'
+for(const scenario of ['pass','rework','cross','local']){
+  const rework=scenario==='rework',cross=scenario==='cross',localEdit=scenario==='local'
+  const modules=cross?['offset.py','scale.py']:['scale.py']
+  const originals=modules.map(file=>read(join(rootFor('demo'),file)))
   const root=await launch('root','OFFLINE DEMO ONLY',scenario)
   const rootSample=root.sample
   assert.equal(root.code,0)
   assert.equal(rootSample?.result.status,'DELIVERY_REQUESTED',rootSample?.result.detail)
   const {result,requests,feedback,formal,repair,deliveries}=rootSample
-  assert.equal(requests,rework?6:4)
+  assert.equal(requests,localEdit?0:rework?6:4)
   assert.equal(result.usage.root,14)
   assert.equal(result.usage.pi,requests*123)
   assert.deepEqual(root.reviews,[result.digest])
   assert.equal(result.usage.ptc,7)
   assert(root.out.includes('fixture-ok'))
-  assert(root.err.includes('FIXTURE STATUS '+(rework?759:513)))
+  assert(root.err.includes('FIXTURE STATUS '+(localEdit?21:rework?759:513)))
   assert.equal(root.err.split('FIXTURE root ').length-1,3)
   const files=JSON.parse(read(join(result.dir,'hashes.json')))
   for(const [path,digest] of Object.entries(files))assert.equal(hash(fs.readFileSync(join(result.dir,path))),digest)
@@ -234,13 +248,51 @@ for(const scenario of ['pass','rework']){
   assert.equal(deliveries[0].repository.project,'demo')
   assert.equal(deliveries[0].operation.push,false)
   assert.equal(root.err.match(/FIXTURE APPROVAL paes_delivery/g)?.length,2)
-  assert.deepEqual([state.selfTestRounds,state.formalReworks],[2,rework?1:0])
-  const dev=JSON.parse(read(join(result.dir,'development.json')))
+  assert.deepEqual([state.selfTestRounds,state.formalReworks],[localEdit?0:2,rework?1:0])
   const acceptance=JSON.parse(read(join(result.dir,'verification.json')))
-  assert.equal(dev.digest,result.digest)
-  assert.equal(dev.digest,acceptance.digest)
-  assert.equal(files['candidate.patch'],dev.digest)
+  assert.equal(acceptance.digest,result.digest)
+  assert.equal(files['candidate.patch'],result.digest)
   const approvals=Array.from(root.err.matchAll(/FIXTURE FINAL ([a-f0-9]{64})/g),m=>m[1])
+  assert.deepEqual(approvals,[result.digest])
+  assert.deepEqual(all.filter(e=>e.step==='decision'&&e.granted).map(e=>e.phase),['contract','final-approval'])
+  assert.equal(all.filter(e=>e.step==='ticket').length,1)
+  assert(all.findIndex(e=>e.step==='decision')<all.findIndex(e=>e.step==='ticket'))
+  assert.equal(all.filter(e=>e.step==='ptc-dispatched').length,1)
+  assert.deepEqual(modules.map(file=>read(join(rootFor('demo'),file))),originals)
+  assert.deepEqual([...deliveries[0].candidate.files].sort(),[...modules,c.test])
+  assert.equal(deliveries[0].candidate.patch,read(join(result.dir,'candidate.patch')))
+  assert.deepEqual([...deliveries[0].candidate.patch.matchAll(/^\+\+\+ b\/(.+)$/gm)].map(m=>m[1]).sort(),[...modules,c.test])
+  const {baseline,red,green,regression,probe}=acceptance.summary
+  assert.deepEqual([baseline.exit,red.exit,green.exit,regression.exit,probe.exit],[0,1,0,0,0])
+  assert.deepEqual(red.assertionFailures,green.tests)
+  assert.equal(green.tests.length,1)
+  assert.deepEqual(regression.tests,baseline.tests)
+  assert.equal(regression.tests.length,2)
+  assert.equal(probe.observed,'4 independent examples passed')
+  const route=state.route
+  assert.equal(route.level,localEdit?'L1':cross?'L3':'L2')
+  assert.equal(route.skipPi,localEdit)
+  assert.equal(route.ptcMandatory,cross)
+  const sent=all.filter(e=>e.step==='pi-dispatched')
+  assert.equal(sent.length,requests)
+  const plan=route.reservations.pi
+  assert.equal(Number(root.err.match(/^FIXTURE PLAN (\d+)$/m)?.[1]),plan)
+  if(localEdit){
+    assert.equal(plan,0)
+    assert.equal(formal,5)
+    assert.equal(deliveries[0].usage.pi,0)
+    assert.equal(state.usage.pi,0)
+    assert.equal(all.find(e=>e.step==='local-edit').digest,result.digest)
+    assert(!files['development.json']&&!files['pi-input.txt'])
+    assert.equal(acceptance.environment.imageTest,local.testImage)
+    console.log('PASS DSH L1, no Pi, fresh Docker, independent DSH PTC',result.run,result.digest)
+    continue
+  }
+  assert(plan>0)
+  assert.equal(plan,route.accounts.find(x=>x.role==='pi').reservation)
+  assert(statusText(result.run,who).includes('Pi 首次派发预留 '+sent[0].reservation))
+  const dev=JSON.parse(read(join(result.dir,'development.json')))
+  assert.equal(dev.digest,result.digest)
   if(rework){
     const parent=dirname(result.dir)
     const first=JSON.parse(read(join(parent,'result.json')))
@@ -252,7 +304,6 @@ for(const scenario of ['pass','rework']){
     assert.equal(first.digest,hash(read(join(parent,'candidate.patch'))))
     assert.equal(result.parent,first.digest)
     assert.notEqual(result.digest,first.digest)
-    assert.deepEqual(approvals,[result.digest])
     assert.deepEqual(original.selfTests.map(t=>t.passed),[true])
     assert.deepEqual(dev.selfTests.map(t=>t.passed),[true])
     assert.equal(failed.kind,'implementation')
@@ -279,8 +330,12 @@ for(const scenario of ['pass','rework']){
     assert.equal(formal,acceptance.summary.red.source==='reused'?7:8)
   }else{
     assert.equal(formal,5)
-    assert.deepEqual(approvals,[result.digest])
-    assert.deepEqual(dev.tools,['grep','read','edit','write','bash','self_test','edit','self_test'])
+    assert.deepEqual(dev.tools,['grep','read',...(cross?['read','edit']:[]),'edit','write','bash','self_test','edit','self_test'])
+    if(cross){
+      assert.equal(state.usage.total,520)
+      assert.equal(deliveries[0].usage.total,513)
+      console.log('PASS DSH L3, scale and offset, planned/first dispatch',result.run,plan,sent[0].reservation)
+    }
     assert.deepEqual(dev.selfTests.map(t=>[t.exit,t.passed]),[[1,false],[0,true]])
     const failure=read(join(result.dir,'development-self-test-1.log'))
     assert.match(failure,/AssertionError: [2-8]\d != 0/)
@@ -292,18 +347,8 @@ for(const scenario of ['pass','rework']){
     assert.equal(files['development-checkpoint-2.patch'],dev.digest)
     assert.notEqual(files['development-checkpoint-1.patch'],dev.digest)
   }
-  assert.deepEqual([...read(join(result.dir,'candidate.patch')).matchAll(/^\+\+\+ b\/(.+)$/gm)].map(m=>m[1]).sort(),
-    ['scale.py',c.test])
-  assert.equal(all.filter(e=>e.step==='ticket').length,1)
   const frozen=all.findIndex(e=>e.step==='development-frozen'&&e.digest===result.digest)
   assert(frozen>=0&&frozen<all.findLastIndex(e=>e.step===(rework?'green-start':'red-start')))
-  const {baseline,red,green,regression,probe}=acceptance.summary
-  assert.deepEqual([red.exit,green.exit,regression.exit,probe.exit],[1,0,0,0])
-  assert.deepEqual(red.assertionFailures,green.tests)
-  assert.equal(green.tests.length,1)
-  assert.deepEqual(regression.tests,baseline.tests)
-  assert.equal(regression.tests.length,2)
-  assert.equal(probe.observed,'4 independent examples passed')
   console.log(rework?'PASS DSH same ticket, A regression failure, fresh Pi B, baseline reuse and B-only PTC':
     'PASS DSH root, Pi feedback, frozen candidate, fresh Docker, independent DSH PTC and evidence')
 }

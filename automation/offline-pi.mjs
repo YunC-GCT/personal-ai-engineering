@@ -16,6 +16,9 @@ export async function offlinePi(agentDir, request, scenario='pass', markers=[]) 
   const markerProbe=`        seen = Path('/tmp/${marker}').exists()\n        print('development marker:', seen)\n`+
     (scenario==='formal'?'        self.assertTrue(seen)\n':"        self.assertEqual(seen, Path.cwd() == Path('/work'))\n")
   const analyze=scenario==='analysis',review=scenario==='review',rework=review||analyze||scenario==='rework'
+  const cross=scenario==='cross'
+  const offsetCases=cross?'        from offset import offset\n        self.assertEqual(offset(7, 5, factor=0), 5)\n'+
+    '        self.assertEqual(offset(7, 5, factor=2), 19)\n        self.assertEqual(offset(7, 5), 12)\n':''
   const analysis=[]
   const advice='Remove the development marker dependency; multiply all inputs.'
   const early=`return value * factor\n\ndef report(value, factor):\n    if value is None:\n        return {"error": "invalid"}\n    return {"mode": "scale", "value": scale(value, factor)}`
@@ -45,12 +48,17 @@ export async function offlinePi(agentDir, request, scenario='pass', markers=[]) 
       if(n===1){
         if(rework)initialSystem=system(input)
         calls=[['grep',{pattern:'def scale'}],['read',{path:'scale.py'}]]
+        if(cross)calls.push(['read',{path:'offset.py'}])
       }else if(n===2){
         assert.match(toolOutput('grep'),/scale.py:1:def scale/)
         assert(toolOutput('read').includes(original))
         calls=[edit(original,review?early:rework?masked(wrong):`return ${wrong} if factor == 0 else value * factor`),
-          ['write',{path:test,content:rework?source:source+markerProbe}],
+          ['write',{path:test,content:rework?source:source+offsetCases+markerProbe}],
           ['bash',{command:`touch /tmp/${marker}`}],['self_test',{}]]
+        if(cross)calls.splice(1,0,['edit',{path:'offset.py',edits:[{
+          oldText:'def offset(value, delta):\n    return value + delta',
+          newText:'from scale import scale\n\ndef offset(value, delta, factor=1):\n    return scale(value, factor) + delta'
+        }]}])
         if(review)calls.splice(2,1)
         if(scenario==='time')calls.push(['bash',{command:'sleep 6'}])
       }else if(rework&&n===4||analyze&&n===7){
